@@ -31,6 +31,7 @@ builds, and the release that took it loses its source. A new pin gets a branch o
 - **CONNECT header fields per stream** and `ConnectError` with the status and fields of a refusal
   (`DialEarlyWithHeaders`, `DialContextWithHeaders`; raycontrol `docs/spec/app-attest-v1.md`).
 - **Windows** amd64 and arm64 libraries; `libcronet.dll` is loaded from the executable's directory only, not `PATH`.
+- **Desktop purego hardening & targets**: `DenyLoad(reason)` permanently blocks lazy `dlopen`/`LoadLibraryEx` fallback after a host security refusal; `ExtraHeaders` sanitizes reserved/internal headers; `NaiveClientOptions` adds `NegotiatePaddingType` (`padding-type-request` / `padding-type-reply`), `QUICIdleTimeout`, `QUICVersion`, `QUICDisableTLSZeroRTT`, `NoPostQuantum`, `StoragePath`, and IPv6 fake server DNS (`2001:db8::1`); `cmd/build-naive` and CI add `linux/arm64`, `darwin/arm64`, and `darwin/amd64` (with `libcronet.dylib` for purego).
 - **Licenses next to the library**: each `lib/<os>_<arch>` module carries `NOTICE.chromium.txt`, the licenses of
   Chromium and of each third-party component shipped in it (`Shipped` not `no` in its `README.chromium`), as plain
   text. The minimized tree has no `tools/licenses`, so `cmd/build-naive` makes it from those files when it packages

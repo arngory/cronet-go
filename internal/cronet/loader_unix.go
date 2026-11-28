@@ -29,6 +29,22 @@ func LoadLibrary(path string) error {
 	return loadError
 }
 
+// DenyLoad permanently prevents LoadLibrary from opening any shared library
+// in this process. If the library was already loaded, it returns an error;
+// otherwise subsequent LoadLibrary calls fail with reason.
+func DenyLoad(reason string) error {
+	if reason == "" {
+		reason = "denied by host"
+	}
+	loadOnce.Do(func() {
+		loadError = fmt.Errorf("cronet: library loading denied: %s", reason)
+	})
+	if libHandle != 0 {
+		return errors.New("cronet: library already loaded")
+	}
+	return loadError
+}
+
 // ensureLoaded attempts to load the library and panics if it fails.
 // It's safe to call from multiple goroutines.
 func ensureLoaded() {
@@ -73,19 +89,26 @@ func findLibrary() string {
 		searchPaths = append(searchPaths, filepath.Dir(executablePath))
 	}
 
-	if ldPath := os.Getenv("LD_LIBRARY_PATH"); ldPath != "" {
-		paths := filepath.SplitList(ldPath)
-		searchPaths = append(searchPaths, paths...)
-	}
-
-	if runtime.GOOS == "darwin" {
-		if dyldPath := os.Getenv("DYLD_LIBRARY_PATH"); dyldPath != "" {
-			paths := filepath.SplitList(dyldPath)
+	// When running privileged (euid 0), ignore caller-controlled environment search paths
+	// and /usr/local/lib (often user-writable on macOS/Linux) so a local user cannot plant
+	// a malicious libcronet shared library.
+	if os.Geteuid() != 0 {
+		if ldPath := os.Getenv("LD_LIBRARY_PATH"); ldPath != "" {
+			paths := filepath.SplitList(ldPath)
 			searchPaths = append(searchPaths, paths...)
 		}
+
+		if runtime.GOOS == "darwin" {
+			if dyldPath := os.Getenv("DYLD_LIBRARY_PATH"); dyldPath != "" {
+				paths := filepath.SplitList(dyldPath)
+				searchPaths = append(searchPaths, paths...)
+			}
+		}
+
+		searchPaths = append(searchPaths, "/usr/local/lib")
 	}
 
-	searchPaths = append(searchPaths, "/usr/local/lib", "/usr/lib")
+	searchPaths = append(searchPaths, "/usr/lib")
 
 	for _, searchPath := range searchPaths {
 		fullPath := filepath.Join(searchPath, libName)

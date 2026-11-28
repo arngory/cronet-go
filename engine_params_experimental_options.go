@@ -5,13 +5,13 @@ import (
 	"strings"
 )
 
-func (p EngineParams) SetExperimentalOption(key string, value any) error {
-	options := strings.TrimSpace(p.ExperimentalOptions())
+func setExperimentalOptionJSON(raw string, key string, value any) (string, error) {
+	options := strings.TrimSpace(raw)
 
 	experimentalOptions := make(map[string]any)
 	if options != "" {
 		if err := json.Unmarshal([]byte(options), &experimentalOptions); err != nil {
-			return err
+			return "", err
 		}
 	}
 
@@ -23,9 +23,46 @@ func (p EngineParams) SetExperimentalOption(key string, value any) error {
 
 	encoded, err := json.Marshal(experimentalOptions)
 	if err != nil {
+		return "", err
+	}
+	return string(encoded), nil
+}
+
+func setQUICExperimentalOptionJSON(raw string, key string, value any) (string, error) {
+	options := strings.TrimSpace(raw)
+	experimentalOptions := make(map[string]any)
+	if options != "" {
+		if err := json.Unmarshal([]byte(options), &experimentalOptions); err != nil {
+			return "", err
+		}
+	}
+	quic, _ := experimentalOptions["QUIC"].(map[string]any)
+	if value != nil {
+		if quic == nil {
+			quic = make(map[string]any)
+		}
+		quic[key] = value
+	} else {
+		delete(quic, key)
+	}
+	if len(quic) == 0 {
+		delete(experimentalOptions, "QUIC")
+	} else {
+		experimentalOptions["QUIC"] = quic
+	}
+	encoded, err := json.Marshal(experimentalOptions)
+	if err != nil {
+		return "", err
+	}
+	return string(encoded), nil
+}
+
+func (p EngineParams) SetExperimentalOption(key string, value any) error {
+	encoded, err := setExperimentalOptionJSON(p.ExperimentalOptions(), key, value)
+	if err != nil {
 		return err
 	}
-	p.SetExperimentalOptions(string(encoded))
+	p.SetExperimentalOptions(encoded)
 	return nil
 }
 
@@ -117,33 +154,60 @@ func (p EngineParams) SetQUICOptions(connectionOptions string, clientConnectionO
 //
 // Call it after SetQUICOptions, which writes the dictionary anew.
 func (p EngineParams) SetQUICAllowUnknownCertRoots(allow bool) error {
-	options := strings.TrimSpace(p.ExperimentalOptions())
-	experimentalOptions := make(map[string]any)
-	if options != "" {
-		if err := json.Unmarshal([]byte(options), &experimentalOptions); err != nil {
-			return err
-		}
-	}
-	quic, _ := experimentalOptions["QUIC"].(map[string]any)
+	var value any
 	if allow {
-		if quic == nil {
-			quic = make(map[string]any)
-		}
-		quic["allow_unknown_cert_roots"] = true
-	} else {
-		delete(quic, "allow_unknown_cert_roots")
+		value = true
 	}
-	if len(quic) == 0 {
-		delete(experimentalOptions, "QUIC")
-	} else {
-		experimentalOptions["QUIC"] = quic
-	}
-	encoded, err := json.Marshal(experimentalOptions)
+	return p.updateQUICOption("allow_unknown_cert_roots", value)
+}
+
+func (p EngineParams) updateQUICOption(key string, value any) error {
+	encoded, err := setQUICExperimentalOptionJSON(p.ExperimentalOptions(), key, value)
 	if err != nil {
 		return err
 	}
-	p.SetExperimentalOptions(string(encoded))
+	p.SetExperimentalOptions(encoded)
 	return nil
+}
+
+// SetQUICIdleTimeout sets idle_connection_timeout_seconds in the "QUIC" dictionary.
+// Passing <= 0 clears the override. Call after SetQUICOptions.
+func (p EngineParams) SetQUICIdleTimeout(seconds int) error {
+	var value any
+	if seconds > 0 {
+		value = seconds
+	}
+	return p.updateQUICOption("idle_connection_timeout_seconds", value)
+}
+
+// SetQUICVersion sets quic_version (e.g. "RFCv2,RFCv1" or "RFCv1") in the "QUIC" dictionary.
+// Passing "" clears the override. Call after SetQUICOptions.
+func (p EngineParams) SetQUICVersion(version string) error {
+	var value any
+	if version != "" {
+		value = version
+	}
+	return p.updateQUICOption("quic_version", value)
+}
+
+// SetQUICDisableTLSZeroRTT sets or clears disable_tls_zero_rtt in the "QUIC" dictionary.
+// Call after SetQUICOptions.
+func (p EngineParams) SetQUICDisableTLSZeroRTT(disable bool) error {
+	var value any
+	if disable {
+		value = true
+	}
+	return p.updateQUICOption("disable_tls_zero_rtt", value)
+}
+
+// SetSSLNoPostQuantum sets or clears the top-level "no_post_quantum" boolean option.
+// When enabled on a libcronet built with the matching patch, post-quantum key agreement
+// (X25519MLKEM768) is omitted from TLS ClientHellos to avoid DPI drops on oversized handshakes.
+func (p EngineParams) SetSSLNoPostQuantum(disable bool) error {
+	if !disable {
+		return p.SetExperimentalOption("no_post_quantum", nil)
+	}
+	return p.SetExperimentalOption("no_post_quantum", true)
 }
 
 func (p EngineParams) SetSocketPoolOptions(maxPerPool, maxPerProxyChain, maxPerGroup int) error {

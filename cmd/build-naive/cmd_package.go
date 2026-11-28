@@ -89,10 +89,17 @@ func packageTargets(targets []Target) {
 				log.Printf("Copied static library for %s", formatTargetLog(t))
 			}
 
-			// For Linux glibc, also copy shared library (for purego mode)
+			// For Linux glibc and macOS, also copy shared library (for purego mode)
 			if t.GOOS == "linux" && t.Libc != "musl" {
 				sourceShared := filepath.Join(srcRoot, outputDirectory, "libcronet.so")
 				destinationShared := filepath.Join(targetDirectory, "libcronet.so")
+				if _, err := os.Stat(sourceShared); err == nil {
+					copyFile(sourceShared, destinationShared)
+					log.Printf("Copied shared library for %s", formatTargetLog(t))
+				}
+			} else if t.GOOS == "darwin" {
+				sourceShared := filepath.Join(srcRoot, outputDirectory, "libcronet.dylib")
+				destinationShared := filepath.Join(targetDirectory, "libcronet.dylib")
 				if _, err := os.Stat(sourceShared); err == nil {
 					copyFile(sourceShared, destinationShared)
 					log.Printf("Copied shared library for %s", formatTargetLog(t))

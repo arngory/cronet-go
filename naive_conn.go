@@ -8,6 +8,8 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
+	"sync"
 
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/baderror"
@@ -36,32 +38,59 @@ func generatePaddingHeader() string {
 }
 
 type paddingConn struct {
+	mu               sync.Mutex
 	readPadding      int
 	writePadding     int
 	readRemaining    int
 	paddingRemaining int
 }
 
+// applyPaddingTypeReply adjusts padding framing according to the server's
+// "padding-type-reply" response header ("0" = kNone, "1" = kVariant1).
+// Missing or unrecognized values preserve the default kVariant1 framing.
+func (p *paddingConn) applyPaddingTypeReply(reply string) {
+	if strings.TrimSpace(reply) != "0" {
+		return
+	}
+	p.mu.Lock()
+	if p.readPadding == 0 && p.readRemaining == 0 && p.paddingRemaining == 0 {
+		p.readPadding = paddingCount
+	}
+	if p.writePadding == 0 {
+		p.writePadding = paddingCount
+	}
+	p.mu.Unlock()
+}
+
 func (p *paddingConn) readWithPadding(reader io.Reader, buffer []byte) (n int, err error) {
-	if p.readRemaining > 0 {
-		if len(buffer) > p.readRemaining {
-			buffer = buffer[:p.readRemaining]
+	p.mu.Lock()
+	readRemaining := p.readRemaining
+	paddingRemaining := p.paddingRemaining
+	readPadding := p.readPadding
+	p.mu.Unlock()
+	if readRemaining > 0 {
+		if len(buffer) > readRemaining {
+			buffer = buffer[:readRemaining]
 		}
 		n, err = reader.Read(buffer)
 		if err != nil {
 			return
 		}
+		p.mu.Lock()
 		p.readRemaining -= n
+		p.mu.Unlock()
 		return
 	}
-	if p.paddingRemaining > 0 {
-		err = rw.SkipN(reader, p.paddingRemaining)
+	if paddingRemaining > 0 {
+		err = rw.SkipN(reader, paddingRemaining)
 		if err != nil {
 			return
 		}
+		p.mu.Lock()
 		p.paddingRemaining = 0
+		p.mu.Unlock()
 	}
-	if p.readPadding < paddingCount {
+	if readPadding < paddingCount {
 		var paddingHeader []byte
 		if len(buffer) >= 3 {
 			paddingHeader = buffer[:3]
@@ -81,16 +110,24 @@ func (p *paddingConn) readWithPadding(reader io.Reader, buffer []byte) (n int, e
 		if err != nil {
 			return
 		}
+		p.mu.Lock()
 		p.readPadding++
 		p.readRemaining = originalDataSize - n
 		p.paddingRemaining = paddingSize
+		p.mu.Unlock()
 		return
 	}
 	return reader.Read(buffer)
 }
 
 func (p *paddingConn) writeWithPadding(writer io.Writer, data []byte) (n int, err error) {
-	if p.writePadding < paddingCount {
+	p.mu.Lock()
+	shouldPad := p.writePadding < paddingCount
+	if shouldPad {
+		p.writePadding++
+	}
+	p.mu.Unlock()
+	if shouldPad {
 		paddingSize := rand.Intn(256)
 		buffer := buf.NewSize(3 + len(data) + paddingSize)
 		defer buffer.Release()
@@ -105,27 +142,31 @@ func (p *paddingConn) writeWithPadding(writer io.Writer, data []byte) (n int, er
 		if err == nil {
 			n = len(data)
 		}
-		p.writePadding++
 		return
 	}
 	return writer.Write(data)
 }
 
 func (p *paddingConn) writeBufferWithPadding(writer io.Writer, buffer *buf.Buffer) error {
-	if p.writePadding < paddingCount {
-		bufferLen := buffer.Len()
-		if bufferLen > maxPaddingChunkSize {
-			_, err := p.writeChunked(writer, buffer.Bytes())
-			return err
-		}
-		paddingSize := rand.Intn(256)
-		header := buffer.ExtendHeader(3)
-		binary.BigEndian.PutUint16(header, uint16(bufferLen))
-		header[2] = byte(paddingSize)
-		if paddingSize > 0 {
-			common.Must(buffer.WriteZeroN(paddingSize))
-		}
-		p.writePadding++
+	p.mu.Lock()
+	if p.writePadding >= paddingCount {
+		p.mu.Unlock()
+		return common.Error(writer.Write(buffer.Bytes()))
+	}
+	bufferLen := buffer.Len()
+	if bufferLen > maxPaddingChunkSize {
+		p.mu.Unlock()
+		_, err := p.writeChunked(writer, buffer.Bytes())
+		return err
+	}
+	p.writePadding++
+	p.mu.Unlock()
+	paddingSize := rand.Intn(256)
+	header := buffer.ExtendHeader(3)
+	binary.BigEndian.PutUint16(header, uint16(bufferLen))
+	header[2] = byte(paddingSize)
+	if paddingSize > 0 {
+		common.Must(buffer.WriteZeroN(paddingSize))
 	}
 	return common.Error(writer.Write(buffer.Bytes()))
 }
@@ -151,31 +192,44 @@ func (p *paddingConn) writeChunked(writer io.Writer, data []byte) (n int, err er
 }
 
 func (p *paddingConn) frontHeadroom() int {
-	if p.writePadding < paddingCount {
+	p.mu.Lock()
+	writePadding := p.writePadding
+	p.mu.Unlock()
+	if writePadding < paddingCount {
 		return 3
 	}
 	return 0
 }
 
 func (p *paddingConn) rearHeadroom() int {
-	if p.writePadding < paddingCount {
+	p.mu.Lock()
+	writePadding := p.writePadding
+	p.mu.Unlock()
+	if writePadding < paddingCount {
 		return 255
 	}
 	return 0
 }
 
 func (p *paddingConn) writerMTU() int {
-	if p.writePadding < paddingCount {
+	p.mu.Lock()
+	writePadding := p.writePadding
+	p.mu.Unlock()
+	if writePadding < paddingCount {
 		return maxPaddingChunkSize
 	}
 	return 0
 }
 
 func (p *paddingConn) readerReplaceable() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	return p.readPadding == paddingCount
 }
 
 func (p *paddingConn) writerReplaceable() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	return p.writePadding == paddingCount
 }
 
@@ -248,6 +302,14 @@ func (c *naiveConn) handshakeResult(headers map[string]string, err error) error 
 	if err != nil {
 		c.logger.WarnContext(c.ctx, "handshake failed: ", err)
 		return err
+	}
+	if headers != nil {
+		for k, v := range headers {
+			if strings.EqualFold(k, "padding-type-reply") {
+				c.applyPaddingTypeReply(v)
+				break
+			}
+		}
 	}
 	c.logger.DebugContext(c.ctx, "handshake succeeded")
 	return nil

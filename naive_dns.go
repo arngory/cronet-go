@@ -34,7 +34,10 @@ type DNSResolverFunc func(ctx context.Context, request *mDNS.Msg) (response *mDN
 
 const chromiumDNSUDPMaxSize = 512
 
-var fakeServerAddress = netip.AddrFrom4([4]byte{192, 0, 2, 1})
+var (
+	fakeServerAddress  = netip.AddrFrom4([4]byte{192, 0, 2, 1})
+	fakeServerAddress6 = netip.MustParseAddr("2001:db8::1")
+)
 
 func serveDNSPacketConn(ctx context.Context, conn net.PacketConn, resolver DNSResolverFunc) error {
 	defer conn.Close()
@@ -419,6 +422,16 @@ func wrapDNSResolverWithFakeServerAddress(resolver DNSResolverFunc, serverName s
 					Ttl:    300,
 				},
 				A: fakeServerAddress.AsSlice(),
+			})
+		} else if question.Qtype == mDNS.TypeAAAA {
+			response.Answer = append(response.Answer, &mDNS.AAAA{
+				Hdr: mDNS.RR_Header{
+					Name:   question.Name,
+					Rrtype: mDNS.TypeAAAA,
+					Class:  mDNS.ClassINET,
+					Ttl:    300,
+				},
+				AAAA: fakeServerAddress6.AsSlice(),
 			})
 		}
 		return response

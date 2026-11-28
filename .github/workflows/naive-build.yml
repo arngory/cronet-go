@@ -41,7 +41,7 @@ jobs:
         run: CGO_ENABLED=1 go test -race -count=1 -tags with_purego . ./internal/... ./cmd/...
       - name: Cross-build purego
         run: |
-          for target in windows/amd64 windows/arm64 linux/amd64 linux/arm64 linux/386 linux/arm darwin/arm64; do
+          for target in windows/amd64 windows/arm64 linux/amd64 linux/arm64 linux/386 linux/arm darwin/arm64 darwin/amd64; do
             CGO_ENABLED=0 GOOS=${target%/*} GOARCH=${target#*/} go build -tags with_purego . ./internal/...
           done
 
@@ -51,7 +51,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: [amd64]
+        arch: [amd64, arm64]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -133,10 +133,12 @@ jobs:
           eval $(go run ./cmd/build-naive --target=linux/${{ matrix.arch }} env --export)
           CGO_ENABLED=1 GOOS=linux GOARCH=${{ matrix.arch }} go -C test test -c -o ../cronet.test .
       - name: Run test binary
+        if: matrix.arch == 'amd64'
         run: ./cronet.test -test.v -test.run=TestEngineVersion
       # The cgo build of a library without datagram streams: include/ without datagram_stream_c.h, include_cgo.go
       # without the define that goes with it. It must build and link, and report no datagram support.
       - name: Build and run test binary without datagram streams
+        if: matrix.arch == 'amd64'
         run: |
           eval $(go run ./cmd/build-naive --target=linux/${{ matrix.arch }} env --export)
           grep -q -- '-DCRONET_GO_HAS_DATAGRAM_STREAM=1' include_cgo.go
@@ -166,6 +168,7 @@ jobs:
       # them. cronet_c.h still declares them, and the stand-ins have names of their own. It must build and link, and
       # report no support for them.
       - name: Build and run test binary without exact server certificates
+        if: matrix.arch == 'amd64'
         run: |
           eval $(go run ./cmd/build-naive --target=linux/${{ matrix.arch }} env --export)
           grep -q -- '-DCRONET_GO_HAS_EXACT_SERVER_CERTIFICATES=1' include_cgo.go
@@ -186,6 +189,7 @@ jobs:
           cp lib/linux_${{ matrix.arch }}/libcronet.so .
           CGO_ENABLED=0 GOOS=linux GOARCH=${{ matrix.arch }} go -C test test -tags with_purego -c -o ../cronet.purego.test .
       - name: Run purego test binary
+        if: matrix.arch == 'amd64'
         run: |
           export LD_LIBRARY_PATH=$PWD
           ./cronet.purego.test -test.v -test.run=TestEngineVersion
@@ -446,6 +450,71 @@ jobs:
       - name: Show artifact digest
         run: echo "cronet-android-${{ matrix.arch }} id=${{ steps.upload.outputs.artifact-id }} sha256=${{ steps.upload.outputs.artifact-digest }}"
 
+  macos:
+    runs-on: macos-14
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, amd64]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: 'recursive'
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: ^1.26
+      - name: Get naiveproxy commit
+        id: naive
+        run: echo "commit=$(git -C naiveproxy rev-parse HEAD)" >> $GITHUB_OUTPUT
+      - name: Get Chromium version
+        id: chromium
+        run: echo "version=$(cat naiveproxy/CHROMIUM_VERSION)" >> $GITHUB_OUTPUT
+      - name: Restore build artifacts
+        id: build-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: naiveproxy/src/out
+          key: naive-build-${{ steps.naive.outputs.commit }}-${{ hashFiles('cmd/build-naive/cmd_build.go', 'cmd/build-naive/cmd.go') }}-darwin-${{ matrix.arch }}
+      - name: Install tools
+        if: steps.build-cache.outputs.cache-hit != 'true'
+        run: brew install ninja ccache
+      - name: Build
+        id: build
+        if: steps.build-cache.outputs.cache-hit != 'true'
+        run: go run ./cmd/build-naive --target=darwin/${{ matrix.arch }} build
+      - name: Save build artifacts
+        if: steps.build.outcome == 'success'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: naiveproxy/src/out
+          key: ${{ steps.build-cache.outputs.cache-primary-key }}
+      - name: Package
+        run: |
+          go run ./cmd/build-naive --target=darwin/${{ matrix.arch }} package --local
+          go run ./cmd/build-naive --target=darwin/${{ matrix.arch }} package
+      - name: Build and run purego test binary
+        if: matrix.arch == 'arm64'
+        run: |
+          cp lib/darwin_${{ matrix.arch }}/libcronet.dylib .
+          CGO_ENABLED=0 GOOS=darwin GOARCH=${{ matrix.arch }} go -C test test -tags with_purego -c -o ../cronet.purego.test .
+          DYLD_LIBRARY_PATH=$PWD ./cronet.purego.test -test.v -test.run=TestEngineVersion
+      - name: Generate checksums
+        run: |
+          find lib include include_cgo.go lib_*_cgo.go -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256 | tee SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        id: upload
+        with:
+          name: cronet-darwin-${{ matrix.arch }}
+          if-no-files-found: error
+          path: |
+            lib/
+            include/
+            include_cgo.go
+            lib_*_cgo.go
+            SHA256SUMS
+
   integration-test:
     needs: [linux]
     strategy:
@@ -565,7 +634,7 @@ jobs:
   # branch is fixed: the push is forced and replaces what was published before.
   publish:
     if: github.event_name == 'workflow_dispatch' && inputs.publish == true && github.ref == 'refs/heads/claude/clever-feynman-w0e2v1'
-    needs: [unit, linux, android, windows, integration-test]
+    needs: [unit, linux, android, windows, macos, integration-test]
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     permissions:
@@ -585,7 +654,7 @@ jobs:
 
       - name: Merge artifacts
         run: |
-          for target in android-arm64 android-arm android-amd64 android-386 linux-amd64 windows-amd64 windows-arm64; do
+          for target in android-arm64 android-arm android-amd64 android-386 linux-amd64 linux-arm64 windows-amd64 windows-arm64 darwin-arm64 darwin-amd64; do
             dir="artifacts/cronet-$target"
             (cd "$dir" && sha256sum -c --quiet SHA256SUMS)
             cp -r "$dir/lib" "$dir/include" "$dir/include_cgo.go" .

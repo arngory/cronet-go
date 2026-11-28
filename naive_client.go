@@ -10,7 +10,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -74,6 +76,12 @@ type NaiveClient struct {
 	quicEnabled             bool
 	quicCongestionControl   QUICCongestionControl
 	quicAllowLocalRoots     bool
+	quicIdleTimeout         time.Duration
+	quicVersion             string
+	quicDisableTLSZeroRTT   bool
+	noPostQuantum           bool
+	storagePath             string
+	negotiatePaddingType    bool
 	// the experimental options, as JSON, of the engine started last: what the client's options came to
 	experimentalOptions      atomic.Pointer[string]
 	quicSessionReceiveWindow uint64
@@ -113,6 +121,20 @@ type NaiveClientOptions struct {
 	// does, while HTTP/2 takes such a root either way. The chain, the name and the key pins are checked as before.
 	// With TrustedRootCertificates it changes nothing: those roots pass over QUIC already.
 	QUICAllowLocallyTrustedRoots bool
+	// QUICIdleTimeout overrides Chromium's QUIC idle_connection_timeout_seconds when positive.
+	QUICIdleTimeout time.Duration
+	// QUICVersion overrides Chromium's quic_version (e.g. "RFCv2,RFCv1") when non-empty.
+	QUICVersion string
+	// QUICDisableTLSZeroRTT sets disable_tls_zero_rtt in the QUIC experimental options.
+	QUICDisableTLSZeroRTT bool
+	// NoPostQuantum disables post-quantum TLS key agreement (X25519MLKEM768) via the
+	// experimental "no_post_quantum" option for networks whose DPI drops oversized ClientHellos.
+	NoPostQuantum bool
+	// StoragePath sets the Cronet storage directory for HTTP/QUIC session persistence (directory must exist).
+	StoragePath string
+	// NegotiatePaddingType sends "padding-type-request: 1, 0" on CONNECT so compatible servers
+	// can negotiate padding framing explicitly via "padding-type-reply".
+	NegotiatePaddingType bool
 	// CertificatePublicKeySHA256 pins the server's certificate: SHA-256 hashes of the DER SubjectPublicKeyInfo of
 	// keys, one of which must be in the chain the server presents (the leaf's, to pin the server and not its CA).
 	// It is checked besides the chain, not in place of it, and for certificates of TrustedRootCertificates too.
@@ -218,7 +240,7 @@ func NewNaiveClient(config NaiveClientOptions) (*NaiveClient, error) {
 		serverName:               serverName,
 		serverURL:                serverURL.String(),
 		authorization:            authorization,
-		extraHeaders:             config.ExtraHeaders,
+		extraHeaders:             sanitizeExtraHeaders(config.ExtraHeaders),
 		concurrency:              concurrency,
 		trustedRootCertificates:  config.TrustedRootCertificates,
 		publicKeyPins:            config.CertificatePublicKeySHA256,
@@ -232,6 +254,12 @@ func NewNaiveClient(config NaiveClientOptions) (*NaiveClient, error) {
 		quicEnabled:              config.QUIC,
 		quicCongestionControl:    config.QUICCongestionControl,
 		quicAllowLocalRoots:      config.QUICAllowLocallyTrustedRoots,
+		quicIdleTimeout:          config.QUICIdleTimeout,
+		quicVersion:              config.QUICVersion,
+		quicDisableTLSZeroRTT:    config.QUICDisableTLSZeroRTT,
+		noPostQuantum:            config.NoPostQuantum,
+		storagePath:              config.StoragePath,
+		negotiatePaddingType:     config.NegotiatePaddingType,
 		receiveWindow:            config.ReceiveWindow,
 		quicSessionReceiveWindow: config.QUICSessionReceiveWindow,
 		started:                  make(chan struct{}),
@@ -298,7 +326,7 @@ func (c *NaiveClient) Start() error {
 		}
 
 		destination := M.ParseSocksaddrHostPort(address, port)
-		if destination.Addr == fakeServerAddress {
+		if destination.Addr == fakeServerAddress || destination.Addr == fakeServerAddress6 {
 			destination = c.serverAddress
 			destination.Port = port
 		}
@@ -359,7 +387,7 @@ func (c *NaiveClient) Start() error {
 		}
 
 		destination := M.ParseSocksaddrHostPort(address, port)
-		if destination.Addr == fakeServerAddress {
+		if destination.Addr == fakeServerAddress || destination.Addr == fakeServerAddress6 {
 			destination = c.serverAddress
 			destination.Port = port
 		}
@@ -413,7 +441,15 @@ func (c *NaiveClient) Start() error {
 	}
 	for i := 0; i < engineCount; i++ {
 		var engine Engine
-		engine, startError = c.startEngine(tcpDialer, udpDialer, dnsServerAddress)
+		engineStorage := c.storagePath
+		if engineStorage != "" && engineCount > 1 {
+			engineStorage = filepath.Join(engineStorage, strconv.Itoa(i))
+			if err := os.MkdirAll(engineStorage, 0o700); err != nil {
+				startError = err
+				return startError
+			}
+		}
+		engine, startError = c.startEngine(tcpDialer, udpDialer, dnsServerAddress, engineStorage)
 		if startError != nil {
 			return startError
 		}
@@ -428,7 +464,7 @@ func (c *NaiveClient) Start() error {
 	return nil
 }
 
-func (c *NaiveClient) startEngine(tcpDialer Dialer, udpDialer UDPDialer, dnsServerAddress M.Socksaddr) (Engine, error) {
+func (c *NaiveClient) startEngine(tcpDialer Dialer, udpDialer UDPDialer, dnsServerAddress M.Socksaddr, storagePath string) (Engine, error) {
 	engine := NewEngine()
 	destroyEngine := func() {
 		engine.Shutdown()
@@ -446,6 +482,9 @@ func (c *NaiveClient) startEngine(tcpDialer Dialer, udpDialer UDPDialer, dnsServ
 	engine.SetUDPDialer(udpDialer)
 
 	params := NewEngineParams()
+	if storagePath != "" {
+		params.SetStoragePath(storagePath)
+	}
 	if c.quicEnabled {
 		params.SetEnableQuic(true)
 	} else {
@@ -494,6 +533,19 @@ func (c *NaiveClient) startEngine(tcpDialer Dialer, udpDialer UDPDialer, dnsServ
 			if paramsError == nil && c.quicAllowLocalRoots {
 				paramsError = params.SetQUICAllowUnknownCertRoots(true)
 			}
+			if paramsError == nil && c.quicIdleTimeout > 0 {
+				secs := int(c.quicIdleTimeout.Seconds())
+				if secs < 1 {
+					secs = 1
+				}
+				paramsError = params.SetQUICIdleTimeout(secs)
+			}
+			if paramsError == nil && c.quicVersion != "" {
+				paramsError = params.SetQUICVersion(c.quicVersion)
+			}
+			if paramsError == nil && c.quicDisableTLSZeroRTT {
+				paramsError = params.SetQUICDisableTLSZeroRTT(true)
+			}
 		} else {
 			receiveWindow := c.receiveWindow
 			if receiveWindow == 0 {
@@ -505,6 +557,9 @@ func (c *NaiveClient) startEngine(tcpDialer Dialer, udpDialer UDPDialer, dnsServ
 			}
 			paramsError = params.SetHTTP2Options(receiveWindow, receiveWindow/2)
 		}
+	}
+	if paramsError == nil && c.noPostQuantum {
+		paramsError = params.SetSSLNoPostQuantum(true)
 	}
 	if paramsError == nil {
 		paramsError = params.SetSocketPoolOptions(2048, 2048, 2040)
@@ -554,7 +609,7 @@ func (c *NaiveClient) CloseAllConnections() {
 // DialEarly opens a tunnel to destination and returns it at once, before the server answers: the first write goes
 // with the CONNECT. NaiveConn.Handshake waits for the answer.
 func (c *NaiveClient) DialEarly(ctx context.Context, destination M.Socksaddr) (NaiveConn, error) {
-	return c.dialEarly(ctx, destination, nil)
+	return c.dialEarly(ctx, destination, nil, false)
 }
 
 // DialEarlyWithHeaders is DialEarly with header added to the CONNECT of this one stream, inside TLS. The names that
@@ -567,7 +622,7 @@ func (c *NaiveClient) DialEarlyWithHeaders(ctx context.Context, destination M.So
 	if err != nil {
 		return nil, err
 	}
-	return c.dialEarly(ctx, destination, streamHeaders)
+	return c.dialEarly(ctx, destination, streamHeaders, false)
 }
 
 // DialContextWithHeaders opens a tunnel to destination with header added to its CONNECT, as DialEarlyWithHeaders
@@ -578,7 +633,11 @@ func (c *NaiveClient) DialContextWithHeaders(ctx context.Context, network string
 	if N.NetworkName(network) != N.NetworkTCP {
 		return nil, os.ErrInvalid
 	}
-	conn, err := c.DialEarlyWithHeaders(ctx, destination, header)
+	streamHeaders, err := connectRequestHeaders(header)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := c.dialEarly(ctx, destination, streamHeaders, true)
 	if err != nil {
 		return nil, err
 	}
@@ -590,7 +649,7 @@ func (c *NaiveClient) DialContextWithHeaders(ctx context.Context, network string
 	return conn, nil
 }
 
-func (c *NaiveClient) dialEarly(ctx context.Context, destination M.Socksaddr, streamHeaders map[string]string) (NaiveConn, error) {
+func (c *NaiveClient) dialEarly(ctx context.Context, destination M.Socksaddr, streamHeaders map[string]string, allowNegotiatePadding bool) (NaiveConn, error) {
 	state := clientState(c.state.Load())
 	switch state {
 	case clientStateRunning:
@@ -609,6 +668,11 @@ func (c *NaiveClient) dialEarly(ctx context.Context, destination M.Socksaddr, st
 	headers := map[string]string{
 		"-connect-authority": destination.String(),
 		"Padding":            generatePaddingHeader(),
+	}
+	// Only negotiate padding-type on blocking dials that complete Handshake before the first write,
+	// avoiding framing desync if an early-data write went out padded before padding-type-reply: 0 arrived.
+	if c.negotiatePaddingType && allowNegotiatePadding {
+		headers["padding-type-request"] = "1, 0"
 	}
 	if c.authorization != "" {
 		headers["proxy-authorization"] = c.authorization
@@ -656,7 +720,7 @@ func (c *NaiveClient) DialContext(ctx context.Context, network string, destinati
 	if N.NetworkName(network) != N.NetworkTCP {
 		return nil, os.ErrInvalid
 	}
-	conn, err := c.DialEarly(ctx, destination)
+	conn, err := c.dialEarly(ctx, destination, nil, true)
 	if err != nil {
 		return nil, err
 	}
