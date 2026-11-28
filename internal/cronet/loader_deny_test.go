@@ -9,9 +9,7 @@ import (
 )
 
 func TestDenyLoadBlocksSubsequentLoadLibrary(t *testing.T) {
-	// Save and restore package-level loader state so this test stays isolated.
-	origOnce := &loadOnce
-	_ = origOnce
+	// Reset the package-level loader state before and after, so this test stays isolated.
 	loadOnce = sync.Once{}
 	loadError = nil
 	libHandle = 0

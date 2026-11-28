@@ -326,7 +326,7 @@ func (c *NaiveClient) Start() error {
 		}
 
 		destination := M.ParseSocksaddrHostPort(address, port)
-		if destination.Addr == fakeServerAddress || destination.Addr == fakeServerAddress6 {
+		if destination.Addr == fakeServerAddress {
 			destination = c.serverAddress
 			destination.Port = port
 		}
@@ -387,7 +387,7 @@ func (c *NaiveClient) Start() error {
 		}
 
 		destination := M.ParseSocksaddrHostPort(address, port)
-		if destination.Addr == fakeServerAddress || destination.Addr == fakeServerAddress6 {
+		if destination.Addr == fakeServerAddress {
 			destination = c.serverAddress
 			destination.Port = port
 		}
@@ -671,7 +671,8 @@ func (c *NaiveClient) dialEarly(ctx context.Context, destination M.Socksaddr, st
 	}
 	// Only negotiate padding-type on blocking dials that complete Handshake before the first write,
 	// avoiding framing desync if an early-data write went out padded before padding-type-reply: 0 arrived.
-	if c.negotiatePaddingType && allowNegotiatePadding {
+	paddingTypeRequested := c.negotiatePaddingType && allowNegotiatePadding
+	if paddingTypeRequested {
 		headers["padding-type-request"] = "1, 0"
 	}
 	if c.authorization != "" {
@@ -708,7 +709,7 @@ func (c *NaiveClient) dialEarly(ctx context.Context, destination M.Socksaddr, st
 		return nil, err
 	}
 	trackedConn := &trackedNaiveConn{
-		NaiveConn: NewNaiveConn(ctx, conn, c.logger),
+		NaiveConn: newNaiveConn(ctx, conn, c.logger, paddingTypeRequested),
 		client:    c,
 	}
 	c.activeConnections.Add(1)

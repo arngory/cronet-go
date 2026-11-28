@@ -32,19 +32,18 @@ builds, and the release that took it loses its source. A new pin gets a branch o
 - **CONNECT header fields per stream** and `ConnectError` with the status and fields of a refusal
   (`DialEarlyWithHeaders`, `DialContextWithHeaders`; raycontrol `docs/spec/app-attest-v1.md`).
 - **Windows** amd64 and arm64 libraries; `libcronet.dll` is loaded from the executable's directory only, not `PATH`.
-- **Desktop options** (not yet on `niko-main`; branch `claude/clever-feynman-w0e2v1-desktop-ci`): `DenyLoad(reason)`
+- **Desktop options**: `DenyLoad(reason)`
   stops the purego loader for good after a host's own check refuses the library; `NaiveClientOptions` gains
-  `NoPostQuantum` (the library's option `no_post_quantum`: no X25519MLKEM768 or MLKEM1024 in the ClientHello),
+  `NoPostQuantum` (the library's option `no_post_quantum`: no post-quantum group among the ClientHello's supported
+  groups, where X25519MLKEM768 is otherwise),
   `NegotiatePaddingType` (`padding-type-request: 1, 0` on the CONNECT of a blocking dial, and an unpadded tunnel on
-  `padding-type-reply: 0`), `QUICIdleTimeout`, `QUICVersion`, `QUICDisableTLSZeroRTT` and `StoragePath`. Three
-  changes of behaviour come with it, for every caller:
+  `padding-type-reply: 0`; a reply to a dial that did not ask changes nothing), `QUICIdleTimeout`, `QUICVersion`,
+  `QUICDisableTLSZeroRTT` and `StoragePath`. Two changes of behaviour come with it, for every caller:
   - as root (euid 0) the purego loader on Linux and macOS no longer searches `LD_LIBRARY_PATH`, `DYLD_LIBRARY_PATH`
     or `/usr/local/lib`: only the executable's directory and `/usr/lib`;
   - `ExtraHeaders` that are invalid (not a token, a bad value) or reserved (pseudo-headers, `-` control fields,
     `Proxy-Authorization`, `Padding`, `Padding-Type-*`, `fastopen`, `Host`, `Content-Length`, connection-specific
-    fields) are dropped silently, where `DialEarlyWithHeaders` refuses the same fields with an error;
-  - the DNS resolver answers AAAA for the server name with a fake `2001:db8::1` (as A with `192.0.2.1`), and a
-    connection to it goes to the server's address.
+    fields) are dropped silently, where `DialEarlyWithHeaders` refuses the same fields with an error.
 
   `cmd/build-naive` builds and packages `libcronet.dylib` for macOS (arm64, amd64), and the library builds
   `shared_library("cronet")` there; that target is unbuilt and untested (no macOS runner yet), so Build runs it only

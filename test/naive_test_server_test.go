@@ -100,6 +100,8 @@ func validSelfSignedCertificate(t *testing.T, commonName string) testCertificate
 //     echoes the tunnel with naive's padding of the first frames;
 //   - to "padding-reply-<type>.test", with a padding-type-request that offers type, it answers padding-type-reply:
 //     type, and for type 0 echoes the tunnel unpadded and records what it read;
+//   - to "unsolicited-padding-reply.test" it answers padding-type-reply: 0 whatever the request offered, and echoes
+//     the tunnel padded, as a server that has not seen the client ask;
 //   - it records the supported groups of every ClientHello.
 type naiveTestServer struct {
 	t    *testing.T
@@ -214,6 +216,8 @@ func (s *naiveTestServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Padding", strings.Repeat("~", 30))
 	if paddingType != "" {
 		w.Header().Set("Padding-Type-Reply", paddingType)
+	} else if host == "unsolicited-padding-reply.test" {
+		w.Header().Set("Padding-Type-Reply", "0")
 	}
 	w.WriteHeader(http.StatusOK)
 	flusher := w.(http.Flusher)

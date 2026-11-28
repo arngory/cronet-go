@@ -278,11 +278,18 @@ type naiveConn struct {
 	ctx    context.Context
 	conn   *BidirectionalConn
 	logger logger.ContextLogger
+	// paddingTypeRequested is set when the CONNECT carried padding-type-request: only then does a
+	// padding-type-reply change the framing, never on a reply the client did not ask for.
+	paddingTypeRequested bool
 	paddingConn
 }
 
 func NewNaiveConn(ctx context.Context, conn *BidirectionalConn, l logger.ContextLogger) NaiveConn {
-	return &naiveConn{Conn: conn, ctx: ctx, conn: conn, logger: l}
+	return newNaiveConn(ctx, conn, l, false)
+}
+
+func newNaiveConn(ctx context.Context, conn *BidirectionalConn, l logger.ContextLogger, paddingTypeRequested bool) *naiveConn {
+	return &naiveConn{Conn: conn, ctx: ctx, conn: conn, logger: l, paddingTypeRequested: paddingTypeRequested}
 }
 
 func (c *naiveConn) Handshake() error {
@@ -303,7 +310,7 @@ func (c *naiveConn) handshakeResult(headers map[string]string, err error) error 
 		c.logger.WarnContext(c.ctx, "handshake failed: ", err)
 		return err
 	}
-	if headers != nil {
+	if c.paddingTypeRequested {
 		for k, v := range headers {
 			if strings.EqualFold(k, "padding-type-reply") {
 				c.applyPaddingTypeReply(v)

@@ -3,7 +3,6 @@ package test
 import (
 	"context"
 	"crypto/tls"
-	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -15,8 +14,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestNaiveNoPostQuantum: with NoPostQuantum the ClientHellos of the engine offer no X25519MLKEM768 (0x11EC) among
-// their supported groups; without it they do. Over HTTP/2, where Go's TLS server sees the ClientHello.
+// postQuantumGroups are the TLS named groups with a post-quantum part: SecP256r1MLKEM768, X25519MLKEM768,
+// SecP384r1MLKEM1024, MLKEM512, MLKEM768, MLKEM1024 and the draft X25519Kyber768Draft00.
+var postQuantumGroups = []tls.CurveID{0x11EB, 0x11EC, 0x11ED, 0x0200, 0x0201, 0x0202, 0x6399}
+
+// TestNaiveNoPostQuantum: with NoPostQuantum the ClientHellos of the engine offer no post-quantum group (any of
+// postQuantumGroups) among their supported groups; without it they offer X25519MLKEM768 (0x11EC). Over HTTP/2,
+// where Go's TLS server sees the ClientHello.
 func TestNaiveNoPostQuantum(t *testing.T) {
 	require.NoError(t, cronet.CheckExactServerCertificatesSupport())
 	certificate := validSelfSignedCertificate(t, "relay entry")
@@ -40,7 +44,13 @@ func TestNaiveNoPostQuantum(t *testing.T) {
 			hellos := server.clientHelloCurves()
 			require.NotEmpty(t, hellos, "the server saw no ClientHello")
 			for _, curves := range hellos {
-				require.Equal(t, !noPostQuantum, slices.Contains(curves, tls.X25519MLKEM768), "supported groups %v", curves)
+				if noPostQuantum {
+					for _, group := range postQuantumGroups {
+						require.NotContains(t, curves, group, "supported groups %v", curves)
+					}
+				} else {
+					require.Contains(t, curves, tls.X25519MLKEM768, "supported groups %v", curves)
+				}
 			}
 		})
 	}
@@ -111,6 +121,42 @@ func TestNaiveNegotiatePaddingType(t *testing.T) {
 			})
 		})
 	}
+
+	// a padding-type-reply the client did not ask for changes nothing: the tunnel stays padded, after Handshake too
+	t.Run("unsolicited reply 0", func(t *testing.T) {
+		server := startNaiveTestServer(t, false, certificate)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		t.Run("NegotiatePaddingType off", func(t *testing.T) {
+			client := startRelayStyleClient(t, server, [][]byte{certificate.der}, nil)
+			destination := M.ParseSocksaddrHostPort("unsolicited-padding-reply.test", 443)
+			conn, err := client.DialContext(ctx, "tcp", destination)
+			require.NoError(t, err)
+			defer conn.Close()
+			require.Empty(t, server.requestHeader(destination.String()).Values("Padding-Type-Request"))
+			require.Equal(t, "0", conn.(cronet.NaiveConn).ResponseHeader().Get("Padding-Type-Reply"))
+			for _, message := range messages {
+				requireEcho(t, conn.(cronet.NaiveConn), message)
+			}
+		})
+
+		t.Run("DialEarly", func(t *testing.T) {
+			client := startRelayStyleClientWith(t, server, [][]byte{certificate.der}, func(options *cronet.NaiveClientOptions) {
+				options.NegotiatePaddingType = true
+			})
+			destination := M.ParseSocksaddrHostPort("unsolicited-padding-reply.test", 8443)
+			conn, err := client.DialEarly(ctx, destination)
+			require.NoError(t, err)
+			defer conn.Close()
+			require.NoError(t, conn.HandshakeContext(ctx))
+			require.Empty(t, server.requestHeader(destination.String()).Values("Padding-Type-Request"))
+			require.Equal(t, "0", conn.ResponseHeader().Get("Padding-Type-Reply"))
+			for _, message := range messages {
+				requireEcho(t, conn, message)
+			}
+		})
+	})
 
 	t.Run("not asked for", func(t *testing.T) {
 		server := startNaiveTestServer(t, false, certificate)

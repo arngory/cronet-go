@@ -21,8 +21,10 @@ on:
 permissions:
   contents: read
 
+# A validation dispatch must not cancel a publishing run on the same ref: publish is in the group (on a push, inputs is
+# empty and the run counts as build).
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}-${{ inputs.publish && 'publish' || 'build' }}
   cancel-in-progress: true
 
 jobs:

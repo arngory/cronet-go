@@ -118,7 +118,7 @@ func TestExperimentalOptionsJSONHelpers(t *testing.T) {
 	}
 }
 
-func TestFakeServerAddressDNSIPv4AndIPv6(t *testing.T) {
+func TestFakeServerAddressDNS(t *testing.T) {
 	fallback := func(ctx context.Context, req *mDNS.Msg) *mDNS.Msg {
 		t.Fatalf("fallback should not be called for serverName query: %v", req.Question)
 		return nil
@@ -138,10 +138,7 @@ func TestFakeServerAddressDNSIPv4AndIPv6(t *testing.T) {
 	qAAAA := new(mDNS.Msg)
 	qAAAA.SetQuestion("proxy.example.", mDNS.TypeAAAA)
 	respAAAA := resolver(context.Background(), qAAAA)
-	if len(respAAAA.Answer) != 1 {
-		t.Fatalf("expected 1 AAAA record, got %d", len(respAAAA.Answer))
-	}
-	if addr, ok := netip.AddrFromSlice(respAAAA.Answer[0].(*mDNS.AAAA).AAAA); !ok || addr != fakeServerAddress6 {
-		t.Fatalf("got AAAA=%v, want %v", addr, fakeServerAddress6)
+	if respAAAA.Rcode != mDNS.RcodeSuccess || len(respAAAA.Answer) != 0 {
+		t.Fatalf("AAAA: rcode=%d answers=%v, want an empty answer", respAAAA.Rcode, respAAAA.Answer)
 	}
 }
