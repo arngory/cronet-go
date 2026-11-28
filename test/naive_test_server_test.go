@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -96,7 +97,12 @@ func validSelfSignedCertificate(t *testing.T, commonName string) testCertificate
 //   - GET answers 200 with the protocol of the request in Test-Proto;
 //   - CONNECT records the request header and answers by the host of the destination: "refuse-<status>.test" with
 //     that status and the fields of refusalHeader, and anything else with 200, Niko-Attest-Nonce and Padding, then
-//     echoes the tunnel with naive's padding of the first frames.
+//     echoes the tunnel with naive's padding of the first frames;
+//   - to "padding-reply-<type>.test", with a padding-type-request that offers type, it answers padding-type-reply:
+//     type, and for type 0 echoes the tunnel unpadded and records what it read;
+//   - to "unsolicited-padding-reply.test" it answers padding-type-reply: 0 whatever the request offered, and echoes
+//     the tunnel padded, as a server that has not seen the client ask;
+//   - it records the supported groups of every ClientHello.
 type naiveTestServer struct {
 	t    *testing.T
 	quic bool
@@ -104,6 +110,8 @@ type naiveTestServer struct {
 
 	access   sync.Mutex
 	requests map[string]http.Header // by the destination of the CONNECT
+	unpadded map[string][]byte      // what an unpadded tunnel read, by the destination of the CONNECT
+	curves   [][]tls.CurveID        // the supported groups of each ClientHello
 }
 
 const naiveTestNonce = "bm9uY2Ugb2YgdGhlIHRlc3Qgc2VydmVyLCAzMiBieXRlcw"
@@ -127,11 +135,20 @@ func refusalHeader(status int) http.Header {
 
 func startNaiveTestServer(t *testing.T, quicServer bool, certificate testCertificate) *naiveTestServer {
 	t.Helper()
-	s := &naiveTestServer{t: t, quic: quicServer, requests: make(map[string]http.Header)}
+	s := &naiveTestServer{t: t, quic: quicServer, requests: make(map[string]http.Header), unpadded: make(map[string][]byte)}
+	tlsConfig := &tls.Config{
+		Certificates: []tls.Certificate{certificate.tls},
+		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			s.access.Lock()
+			s.curves = append(s.curves, slices.Clone(hello.SupportedCurves))
+			s.access.Unlock()
+			return nil, nil
+		},
+	}
 	if !quicServer {
 		server := httptest.NewUnstartedServer(s)
 		server.EnableHTTP2 = true
-		server.TLS = &tls.Config{Certificates: []tls.Certificate{certificate.tls}}
+		server.TLS = tlsConfig
 		server.StartTLS()
 		t.Cleanup(server.Close)
 		s.port = uint16(server.Listener.Addr().(*net.TCPAddr).Port)
@@ -142,7 +159,7 @@ func startNaiveTestServer(t *testing.T, quicServer bool, certificate testCertifi
 	s.port = uint16(udpConn.LocalAddr().(*net.UDPAddr).Port)
 	server := &http3.Server{
 		Handler:    s,
-		TLSConfig:  http3.ConfigureTLSConfig(&tls.Config{Certificates: []tls.Certificate{certificate.tls}}),
+		TLSConfig:  http3.ConfigureTLSConfig(tlsConfig),
 		QUICConfig: &quic.Config{MaxIdleTimeout: 30 * time.Second},
 	}
 	served := make(chan struct{})
@@ -187,12 +204,63 @@ func (s *naiveTestServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	paddingType, negotiating := strings.CutPrefix(strings.TrimSuffix(host, ".test"), "padding-reply-")
+	offered := slices.ContainsFunc(strings.Split(r.Header.Get("Padding-Type-Request"), ","), func(offer string) bool {
+		return strings.TrimSpace(offer) == paddingType
+	})
+	if !negotiating || !offered {
+		paddingType = ""
+	}
+
 	w.Header().Set("Niko-Attest-Nonce", naiveTestNonce)
 	w.Header().Set("Padding", strings.Repeat("~", 30))
+	if paddingType != "" {
+		w.Header().Set("Padding-Type-Reply", paddingType)
+	} else if host == "unsolicited-padding-reply.test" {
+		w.Header().Set("Padding-Type-Reply", "0")
+	}
 	w.WriteHeader(http.StatusOK)
 	flusher := w.(http.Flusher)
 	flusher.Flush()
+	if paddingType == "0" {
+		_ = s.unpaddedEcho(r.Host, r.Body, w, flusher)
+		return
+	}
 	_ = naiveEcho(r.Body, w, flusher)
+}
+
+// unpaddedEcho writes back what it reads as it is, and records it under destination.
+func (s *naiveTestServer) unpaddedEcho(destination string, reader io.Reader, writer io.Writer, flusher http.Flusher) error {
+	buffer := make([]byte, 65535)
+	for {
+		n, err := reader.Read(buffer)
+		if n > 0 {
+			s.access.Lock()
+			s.unpadded[destination] = append(s.unpadded[destination], buffer[:n]...)
+			s.access.Unlock()
+			if _, err := writer.Write(buffer[:n]); err != nil {
+				return err
+			}
+			flusher.Flush()
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// unpaddedBytes returns what the unpadded tunnel to destination has read so far.
+func (s *naiveTestServer) unpaddedBytes(destination string) []byte {
+	s.access.Lock()
+	defer s.access.Unlock()
+	return slices.Clone(s.unpadded[destination])
+}
+
+// clientHelloCurves returns the supported groups of each ClientHello so far.
+func (s *naiveTestServer) clientHelloCurves() [][]tls.CurveID {
+	s.access.Lock()
+	defer s.access.Unlock()
+	return slices.Clone(s.curves)
 }
 
 // requestHeader returns the header of the CONNECT to destination, nil if there was none.

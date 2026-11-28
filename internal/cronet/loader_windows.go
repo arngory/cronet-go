@@ -27,6 +27,22 @@ func LoadLibrary(path string) error {
 	return loadError
 }
 
+// DenyLoad permanently prevents LoadLibrary from opening any DLL in this
+// process. If the library was already loaded, it returns an error; otherwise
+// subsequent LoadLibrary calls fail with reason.
+func DenyLoad(reason string) error {
+	if reason == "" {
+		reason = "denied by host"
+	}
+	loadOnce.Do(func() {
+		loadError = fmt.Errorf("cronet: library loading denied: %s", reason)
+	})
+	if libHandle != 0 {
+		return errors.New("cronet: library already loaded")
+	}
+	return loadError
+}
+
 func ensureLoaded() {
 	err := LoadLibrary("")
 	if err != nil {

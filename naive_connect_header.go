@@ -62,6 +62,31 @@ func connectRequestHeaders(header http.Header) (map[string]string, error) {
 	return result, nil
 }
 
+// sanitizeExtraHeaders returns a copy of NaiveClientOptions.ExtraHeaders with
+// reserved client-managed headers (Proxy-Authorization, Padding, Padding-Type-*,
+// hop-by-hop fields, pseudo-headers, internal "-" keys) and malformed entries
+// removed so user-supplied headers cannot clobber protocol framing or auth.
+func sanitizeExtraHeaders(headers map[string]string) map[string]string {
+	if len(headers) == 0 {
+		return nil
+	}
+	sanitized := make(map[string]string, len(headers))
+	for name, value := range headers {
+		if strings.HasPrefix(name, ":") || !validHeaderName(name) || !validHeaderValue(value) {
+			continue
+		}
+		lowerName := strings.ToLower(name)
+		if strings.HasPrefix(lowerName, "-") || connectHeaderReserved[lowerName] {
+			continue
+		}
+		sanitized[name] = value
+	}
+	if len(sanitized) == 0 {
+		return nil
+	}
+	return sanitized
+}
+
 // validHeaderName reports whether name is a token (RFC 9110 section 5.1).
 func validHeaderName(name string) bool {
 	if name == "" {

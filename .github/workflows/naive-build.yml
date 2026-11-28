@@ -7,15 +7,26 @@ on:
         description: 'Publish the built libraries to the go-158 branch, overwriting it'
         type: boolean
         default: false
+      macos:
+        description: 'Also build the macOS libraries (arm64, amd64): unbuilt and untested so far, never published'
+        type: boolean
+        default: false
+      skip_android_windows:
+        description: 'Validation run: skip the Android and Windows libraries (Publish does not run then)'
+        type: boolean
+        default: false
   push:
     branches: [niko-main]
 
 permissions:
   contents: read
 
+# A validation dispatch must not cancel a publishing run on the same ref: publish is in the group (on a push, inputs is
+# empty and the run counts as build). A publishing run is never cancelled part-way, by a later one either: it waits
+# (!inputs.publish is true on a push, inputs.publish being null there).
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}-${{ inputs.publish && 'publish' || 'build' }}
+  cancel-in-progress: ${{ !inputs.publish }}
 
 jobs:
   # The Go code that needs no library: DatagramConn against a fake stream, the loader, the build tool. purego, since
@@ -41,10 +52,11 @@ jobs:
         run: CGO_ENABLED=1 go test -race -count=1 -tags with_purego . ./internal/... ./cmd/...
       - name: Cross-build purego
         run: |
-          for target in windows/amd64 windows/arm64 linux/amd64 linux/arm64 linux/386 linux/arm darwin/arm64; do
+          for target in windows/amd64 windows/arm64 linux/amd64 linux/arm64 linux/386 linux/arm darwin/arm64 darwin/amd64; do
             CGO_ENABLED=0 GOOS=${target%/*} GOARCH=${target#*/} go build -tags with_purego . ./internal/...
           done
 
+  # amd64 only: linux/arm64 returns when a runner can run its tests (FORK.md)
   linux:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -214,6 +226,7 @@ jobs:
         run: echo "cronet-linux-${{ matrix.arch }} id=${{ steps.upload.outputs.artifact-id }} sha256=${{ steps.upload.outputs.artifact-digest }}"
 
   windows:
+    if: inputs.skip_android_windows != true
     runs-on: windows-2022
     timeout-minutes: 300
     env:
@@ -312,7 +325,7 @@ jobs:
           # The DLL beside the test binary, which purego loads from there
           cp lib/windows_${{ matrix.arch }}/libcronet.dll .
           CGO_ENABLED=0 GOOS=windows GOARCH=${{ matrix.arch }} go -C test test -tags with_purego -c -o ../cronet.test.exe .
-          ./cronet.test.exe -test.v -test.run='TestEngineVersion|TestPublicSiteChainEndsAtTrustedIntermediate|TestDatagram|TestExactServerCertificates|TestNaiveExactServerCertificates|TestNaiveConnectHeaders'
+          ./cronet.test.exe -test.v -test.run='TestEngineVersion|TestPublicSiteChainEndsAtTrustedIntermediate|TestDatagram|TestExactServerCertificates|TestNaiveExactServerCertificates|TestNaiveConnectHeaders|TestNaiveNoPostQuantum|TestNaiveNegotiatePaddingType'
         env:
           CRONET_TEST_PUBLIC_SITES: "1"
       - name: Generate checksums
@@ -337,6 +350,7 @@ jobs:
             SHA256SUMS
 
   android:
+    if: inputs.skip_android_windows != true
     runs-on: ubuntu-22.04
     timeout-minutes: 120
     strategy:
@@ -445,6 +459,74 @@ jobs:
             SHA256SUMS
       - name: Show artifact digest
         run: echo "cronet-android-${{ matrix.arch }} id=${{ steps.upload.outputs.artifact-id }} sha256=${{ steps.upload.outputs.artifact-digest }}"
+
+  # Only on a dispatch that asks for it (input macos). No other job waits for it and Publish does not take its
+  # libraries: they have never been built, and no test has run against them.
+  macos:
+    if: github.event_name == 'workflow_dispatch' && inputs.macos == true
+    runs-on: macos-14
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, amd64]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: 'recursive'
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: ^1.26
+      - name: Get naiveproxy commit
+        id: naive
+        run: echo "commit=$(git -C naiveproxy rev-parse HEAD)" >> $GITHUB_OUTPUT
+      - name: Get Chromium version
+        id: chromium
+        run: echo "version=$(cat naiveproxy/CHROMIUM_VERSION)" >> $GITHUB_OUTPUT
+      - name: Restore build artifacts
+        id: build-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: naiveproxy/src/out
+          key: naive-build-${{ steps.naive.outputs.commit }}-${{ hashFiles('cmd/build-naive/cmd_build.go', 'cmd/build-naive/cmd.go') }}-darwin-${{ matrix.arch }}
+      - name: Install tools
+        if: steps.build-cache.outputs.cache-hit != 'true'
+        run: brew install ninja ccache
+      - name: Build
+        id: build
+        if: steps.build-cache.outputs.cache-hit != 'true'
+        run: go run ./cmd/build-naive --target=darwin/${{ matrix.arch }} build
+      - name: Save build artifacts
+        if: steps.build.outcome == 'success'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: naiveproxy/src/out
+          key: ${{ steps.build-cache.outputs.cache-primary-key }}
+      - name: Package
+        run: |
+          go run ./cmd/build-naive --target=darwin/${{ matrix.arch }} package --local
+          go run ./cmd/build-naive --target=darwin/${{ matrix.arch }} package
+      - name: Build and run purego test binary
+        if: matrix.arch == 'arm64'
+        run: |
+          cp lib/darwin_${{ matrix.arch }}/libcronet.dylib .
+          CGO_ENABLED=0 GOOS=darwin GOARCH=${{ matrix.arch }} go -C test test -tags with_purego -c -o ../cronet.purego.test .
+          DYLD_LIBRARY_PATH=$PWD ./cronet.purego.test -test.v -test.run=TestEngineVersion
+      - name: Generate checksums
+        run: |
+          find lib include include_cgo.go lib_*_cgo.go -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256 | tee SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        id: upload
+        with:
+          name: cronet-darwin-${{ matrix.arch }}
+          if-no-files-found: error
+          path: |
+            lib/
+            include/
+            include_cgo.go
+            lib_*_cgo.go
+            SHA256SUMS
 
   integration-test:
     needs: [linux]
@@ -563,8 +645,9 @@ jobs:
 
   # Runs only when asked for by a manual dispatch of this branch. The target
   # branch is fixed: the push is forced and replaces what was published before.
+  # It takes every platform it publishes, so not on a validation run (skip_android_windows).
   publish:
-    if: github.event_name == 'workflow_dispatch' && inputs.publish == true && github.ref == 'refs/heads/niko-main'
+    if: github.event_name == 'workflow_dispatch' && inputs.publish == true && inputs.skip_android_windows != true && github.ref == 'refs/heads/niko-main'
     needs: [unit, linux, android, windows, integration-test]
     runs-on: ubuntu-22.04
     timeout-minutes: 30

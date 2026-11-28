@@ -32,13 +32,31 @@ builds, and the release that took it loses its source. A new pin gets a branch o
 - **CONNECT header fields per stream** and `ConnectError` with the status and fields of a refusal
   (`DialEarlyWithHeaders`, `DialContextWithHeaders`; raycontrol `docs/spec/app-attest-v1.md`).
 - **Windows** amd64 and arm64 libraries; `libcronet.dll` is loaded from the executable's directory only, not `PATH`.
+- **Desktop options**: `DenyLoad(reason)`
+  stops the purego loader for good after a host's own check refuses the library; `NaiveClientOptions` gains
+  `NoPostQuantum` (the library's option `no_post_quantum`: no post-quantum group among the ClientHello's supported
+  groups, where X25519MLKEM768 is otherwise),
+  `NegotiatePaddingType` (`padding-type-request: 1, 0` on the CONNECT of a blocking dial, and an unpadded tunnel on
+  `padding-type-reply: 0`; a reply to a dial that did not ask changes nothing), `QUICIdleTimeout`, `QUICVersion`,
+  `QUICDisableTLSZeroRTT` and `StoragePath`. Two changes of behaviour come with it, for every caller:
+  - as root (euid 0) the purego loader on Linux and macOS no longer searches `LD_LIBRARY_PATH`, `DYLD_LIBRARY_PATH`
+    or `/usr/local/lib`: only the executable's directory and `/usr/lib`;
+  - `ExtraHeaders` that are invalid (not a token, a bad value) or reserved (pseudo-headers, `-` control fields,
+    `Proxy-Authorization`, `Padding`, `Padding-Type-*`, `fastopen`, `Host`, `Content-Length`, connection-specific
+    fields) are dropped silently, where `DialEarlyWithHeaders` refuses the same fields with an error.
+
+  `cmd/build-naive` builds and packages `libcronet.dylib` for macOS (arm64, amd64), and the library builds
+  `shared_library("cronet")` there; that target is unbuilt and untested (no macOS runner yet), so Build runs it only
+  on a dispatch with `macos` and Publish never takes it. `linux/arm64` is out of Build and Publish: no runner could
+  run its tests; it returns when one can.
 - **Licenses next to the library**: each `lib/<os>_<arch>` module carries `NOTICE.chromium.txt`, the licenses of
   Chromium and of each third-party component shipped in it (`Shipped` not `no` in its `README.chromium`), as plain
   text. The minimized tree has no `tools/licenses`, so `cmd/build-naive` makes it from those files when it packages
   the libraries.
 - **CI** (`naive-build.yml`): Go unit tests and purego cross-builds, the libraries for the platforms above, the test
-  module (`test/`: datagram streams against a quic-go server, certificates, roots, CONNECT fields) on Linux and
-  Windows; publishing to `go-158` on request.
+  module (`test/`: datagram streams against a quic-go server, certificates, roots, CONNECT fields, post-quantum
+  groups, padding negotiation) on Linux and Windows; publishing to `go-158` on request. A dispatch with
+  `skip_android_windows` builds and tests Linux alone, to check a change quickly; Publish does not run then.
 
 ## Who pins it
 

@@ -199,7 +199,68 @@ func certificateSubjectAndKey(der []byte) (string, [sha256.Size]byte, error) {
 	if err != nil {
 		return "", [sha256.Size]byte{}, err
 	}
-	return subject.String(), sha256.Sum256(certificate.TBS.PublicKey.FullBytes), nil
+	return formatSubject(subject), sha256.Sum256(certificate.TBS.PublicKey.FullBytes), nil
+}
+
+// subjectAttributeNames are the attribute types pkix.RDNSequence.String names in every Go version. Go 1.27 prints
+// more as text (organizationIdentifier, emailAddress), so formatSubject names only these, and the list stays the
+// same whichever Go generates it.
+var subjectAttributeNames = map[string]string{
+	"2.5.4.6":  "C",
+	"2.5.4.10": "O",
+	"2.5.4.11": "OU",
+	"2.5.4.3":  "CN",
+	"2.5.4.5":  "SERIALNUMBER",
+	"2.5.4.7":  "L",
+	"2.5.4.8":  "ST",
+	"2.5.4.9":  "STREET",
+	"2.5.4.17": "POSTALCODE",
+}
+
+// formatSubject prints a subject as pkix.RDNSequence.String does up to Go 1.26: the RDNs last first, the attributes of
+// one joined by +, a named type as NAME=value with RFC 2253 escaping, any other type as its dotted OID followed by =#
+// and the hex of the value marshalled again by encoding/asn1 (a string as PrintableString, or UTF8String when it
+// has other characters: not necessarily the certificate's own encoding).
+func formatSubject(subject pkix.RDNSequence) string {
+	var builder strings.Builder
+	for i := len(subject) - 1; i >= 0; i-- {
+		if i < len(subject)-1 {
+			builder.WriteByte(',')
+		}
+		for j, attribute := range subject[i] {
+			if j > 0 {
+				builder.WriteByte('+')
+			}
+			oid := attribute.Type.String()
+			name, named := subjectAttributeNames[oid]
+			if !named {
+				der, err := asn1.Marshal(attribute.Value)
+				if err == nil {
+					builder.WriteString(oid + "=#" + hex.EncodeToString(der))
+					continue
+				}
+				name = oid
+			}
+			builder.WriteString(name + "=")
+			value := fmt.Sprint(attribute.Value)
+			for k, c := range value {
+				escape := false
+				switch c {
+				case ',', '+', '"', '\\', '<', '>', ';':
+					escape = true
+				case ' ':
+					escape = k == 0 || k == len(value)-1
+				case '#':
+					escape = k == 0
+				}
+				if escape {
+					builder.WriteByte('\\')
+				}
+				builder.WriteRune(c)
+			}
+		}
+	}
+	return builder.String()
 }
 
 func formatRootStoreGoFile(version int, anchors []rootStoreAnchor) ([]byte, error) {
