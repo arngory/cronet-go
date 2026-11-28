@@ -356,15 +356,26 @@ var naiveTestTransports = []struct {
 // name, trusting exactly the given certificates.
 func startRelayStyleClient(t *testing.T, server *naiveTestServer, certificates [][]byte, extraHeaders map[string]string) *cronet.NaiveClient {
 	t.Helper()
-	client, err := cronet.NewNaiveClient(cronet.NaiveClientOptions{
+	return startRelayStyleClientWith(t, server, certificates, func(options *cronet.NaiveClientOptions) {
+		options.ExtraHeaders = extraHeaders
+	})
+}
+
+// startRelayStyleClientWith is startRelayStyleClient with the options that configure sets.
+func startRelayStyleClientWith(t *testing.T, server *naiveTestServer, certificates [][]byte, configure func(*cronet.NaiveClientOptions)) *cronet.NaiveClient {
+	t.Helper()
+	options := cronet.NaiveClientOptions{
 		ServerAddress:           M.ParseSocksaddrHostPort("127.0.0.1", server.port),
 		Username:                "test",
 		Password:                "test",
 		DNSResolver:             localhostDNSResolver(t),
 		ExactServerCertificates: certificates,
-		ExtraHeaders:            extraHeaders,
 		QUIC:                    server.quic,
-	})
+	}
+	if configure != nil {
+		configure(&options)
+	}
+	client, err := cronet.NewNaiveClient(options)
 	require.NoError(t, err)
 	require.NoError(t, client.Start())
 	t.Cleanup(func() { client.Close() })
