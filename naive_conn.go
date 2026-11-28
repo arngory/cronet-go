@@ -284,6 +284,10 @@ type naiveConn struct {
 	paddingConn
 }
 
+// NewNaiveConn wraps conn, the stream of a CONNECT to a naive server, in naive's padding framing (kVariant1). It never
+// applies a padding-type-reply: the framing stays kVariant1 whatever the response says. A caller that sends
+// padding-type-request itself must handle the reply: after padding-type-reply: 0 the server neither pads nor expects
+// padding, which this conn does not follow.
 func NewNaiveConn(ctx context.Context, conn *BidirectionalConn, l logger.ContextLogger) NaiveConn {
 	return newNaiveConn(ctx, conn, l, false)
 }

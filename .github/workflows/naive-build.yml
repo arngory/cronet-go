@@ -22,10 +22,11 @@ permissions:
   contents: read
 
 # A validation dispatch must not cancel a publishing run on the same ref: publish is in the group (on a push, inputs is
-# empty and the run counts as build).
+# empty and the run counts as build). A publishing run is never cancelled part-way, by a later one either: it waits
+# (!inputs.publish is true on a push, inputs.publish being null there).
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}-${{ inputs.publish && 'publish' || 'build' }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ !inputs.publish }}
 
 jobs:
   # The Go code that needs no library: DatagramConn against a fake stream, the loader, the build tool. purego, since
