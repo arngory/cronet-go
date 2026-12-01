@@ -168,9 +168,8 @@ func generateLocalCGOFiles(targets []Target) {
 
 		var ldFlags []string
 
-		// The library is named by its path on every platform: Go 1.26.11 and
-		// later reject -l:libcronet.a in #cgo LDFLAGS
-		ldFlags = append(ldFlags, fmt.Sprintf("${SRCDIR}/lib/%s/libcronet.a", directoryName))
+		libraryPath := fmt.Sprintf("${SRCDIR}/lib/%s/libcronet.a", directoryName)
+		ldFlags = append(ldFlags, libraryPath)
 
 		ldFlags = append(ldFlags, linkFlags.LDFlags...)
 		ldFlags = append(ldFlags, linkFlags.Libs...)
@@ -388,8 +387,6 @@ go 1.20
 
 		var ldFlags []string
 
-		// The library is named by its path on every platform: Go 1.26.11 and
-		// later reject -l:libcronet.a in #cgo LDFLAGS
 		ldFlags = append(ldFlags, "${SRCDIR}/libcronet.a")
 
 		ldFlags = append(ldFlags, linkFlags.LDFlags...)
