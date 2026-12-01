@@ -9,7 +9,7 @@ the naive client of [Niko](https://github.com/arngory/niko). The library itself 
 
 | Branch | What |
 |---|---|
-| `niko-main` | the source and the default branch: upstream `main` (`e265295`, merged 2026-12-01) and the changes below. Pull requests go here; a push runs Build (`naive-build.yml`), and Publish runs from here only. Not `niko`: git cannot hold a branch `niko` beside the `niko/*` ones |
+| `niko-main` | the source and the default branch: upstream `main` up to `e265295` and the changes below. That merge was squashed (arngory/cronet-go#7, `80d2cee`), so git does not know upstream's commits are here: the next sync takes `e265295..upstream/main`, not what `git merge-base` gives. Pull requests go here; a push runs Build (`naive-build.yml`), and Publish runs from here only. Not `niko`: git cannot hold a branch `niko` beside the `niko/*` ones |
 | `claude/clever-feynman-w0e2v1` | the source until 2026-11-18 (`41d0e10`, where `niko-main` starts); no longer built |
 | `go-158` | the Go module Niko takes: the source with the built libcronet in `lib/` (Android arm, arm64, 386 and amd64, Linux amd64, Windows amd64 and arm64). Build writes it on request (`publish`) and replaces it each time |
 | `niko/go-158-20261118` | the `go-158` commit Niko pins now (`747109c`, the first with `NOTICE.chromium.txt`) |
@@ -24,10 +24,11 @@ builds, and the release that took it loses its source. A new pin gets a branch o
 ## What differs from upstream
 
 - **Chromium 158**: the submodule is arngory/naiveproxy, the naive stack ported from klzgrad's Chromium 154 onto 158.
-  Upstream's moves of its own submodule (SagerNet/naiveproxy `cronet-go`) are not taken with its merges: the
-  eMudhra blocklist (`2e12f39`) and the custom socket factory off the network thread (`c9c1d9d`, `e265295`) wait
-  for arngory/naiveproxy. Until then the dialers still run on the network thread, though `types.go` says a pool
-  worker; the Go side of `c9c1d9d` (in-flight dials cancelled by `CloseAllConnections`) works either way.
+  Upstream's moves of its own submodule (SagerNet/naiveproxy `cronet-go*` branches) are not taken with its merges;
+  what they bring goes to arngory/naiveproxy first, then the submodule moves here. Up to `e265295` all of it is in:
+  the custom socket factory dials off the network thread, on a Cronet thread pool worker (`c9c1d9d`, `e265295`;
+  SagerNet/naiveproxy `d10b212`, `467414d`, in arngory/naiveproxy#4), and the eMudhra blocklist (`2e12f39`;
+  SagerNet/naiveproxy `728f5e7`) came with the Chromium 158 import.
 - **Datagram streams** for naive's UDP over HTTP/3 (connect-udp, raycontrol `docs/spec/naive-udp-v1.md`):
   `DatagramStream`, `DatagramConn` (`datagram_*.go`), with their errors and counters.
 - **Certificate pins** for the node's certificate (raycontrol `docs/spec/cert-pin-v1.md`, `niko-pin`): exact server certificates
