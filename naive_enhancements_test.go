@@ -125,20 +125,33 @@ func TestFakeServerAddressDNS(t *testing.T) {
 	}
 
 	resolver := wrapDNSResolverWithFakeServerAddress(fallback, "proxy.example")
+	// The fake address is IPv4 where IPv4 routes, else IPv6, else loopback (selectFakeServerAddress): the
+	// answer of its own family holds it, the other one is empty.
+	want := selectFakeServerAddress()
 	qA := new(mDNS.Msg)
 	qA.SetQuestion("proxy.example.", mDNS.TypeA)
 	respA := resolver(context.Background(), qA)
-	if len(respA.Answer) != 1 {
-		t.Fatalf("expected 1 A record, got %d", len(respA.Answer))
-	}
-	if addr, ok := netip.AddrFromSlice(respA.Answer[0].(*mDNS.A).A); !ok || addr != fakeServerAddress {
-		t.Fatalf("got A=%v, want %v", addr, fakeServerAddress)
-	}
-
 	qAAAA := new(mDNS.Msg)
 	qAAAA.SetQuestion("proxy.example.", mDNS.TypeAAAA)
 	respAAAA := resolver(context.Background(), qAAAA)
-	if respAAAA.Rcode != mDNS.RcodeSuccess || len(respAAAA.Answer) != 0 {
-		t.Fatalf("AAAA: rcode=%d answers=%v, want an empty answer", respAAAA.Rcode, respAAAA.Answer)
+	if respA.Rcode != mDNS.RcodeSuccess || respAAAA.Rcode != mDNS.RcodeSuccess {
+		t.Fatalf("rcode A=%d AAAA=%d, want success", respA.Rcode, respAAAA.Rcode)
+	}
+	answer, empty := respA, respAAAA
+	if want.Is6() {
+		answer, empty = respAAAA, respA
+	}
+	if len(answer.Answer) != 1 || len(empty.Answer) != 0 {
+		t.Fatalf("for %v: A=%v AAAA=%v, want one record of its family", want, respA.Answer, respAAAA.Answer)
+	}
+	var got netip.Addr
+	switch record := answer.Answer[0].(type) {
+	case *mDNS.A:
+		got, _ = netip.AddrFromSlice(record.A)
+	case *mDNS.AAAA:
+		got, _ = netip.AddrFromSlice(record.AAAA)
+	}
+	if got.Unmap() != want {
+		t.Fatalf("got %v, want %v", got, want)
 	}
 }
