@@ -103,18 +103,30 @@ func validSelfSignedCertificate(t *testing.T, commonName string) testCertificate
 //   - to "unsolicited-padding-reply.test" it answers padding-type-reply: 0 whatever the request offered, and echoes
 //     the tunnel padded, as a server that has not seen the client ask;
 //   - it records the supported groups of every ClientHello;
-//   - it records how the request of each padded tunnel ended, and ends its answer there.
+//   - it records how the request of each padded tunnel ended, and ends its answer there;
+//   - to "linger-silent.test" it does not end its answer where the request ended: it sends nothing more and waits for
+//     the client to give the stream up, which it records;
+//   - to "linger-trickle.test" it sends lingerTrickles more bytes after the request's end, one every trickleEvery, and
+//     then ends its answer.
 type naiveTestServer struct {
 	t    *testing.T
 	quic bool
 	port uint16
 
 	access   sync.Mutex
-	requests map[string]http.Header // by the destination of the CONNECT
-	unpadded map[string][]byte      // what an unpadded tunnel read, by the destination of the CONNECT
-	ends     map[string]error       // how the request of a tunnel ended, by the destination: io.EOF for its end
-	curves   [][]tls.CurveID        // the supported groups of each ClientHello
+	requests map[string]http.Header   // by the destination of the CONNECT
+	unpadded map[string][]byte        // what an unpadded tunnel read, by the destination of the CONNECT
+	ends     map[string]error         // how the request of a tunnel ended, by the destination: io.EOF for its end
+	curves   [][]tls.CurveID          // the supported groups of each ClientHello
+	gone     map[string]chan struct{} // closed when the client gave up the stream of a tunnel left open, by the destination
+
+	// how often "linger-trickle.test" sends a byte after the request's end; set before the client dials
+	trickleEvery time.Duration
 }
+
+// lingerTrickles is how many bytes "linger-trickle.test" sends after the request's end: with the echo's frame, within
+// naive's padded frames.
+const lingerTrickles = 6
 
 const naiveTestNonce = "bm9uY2Ugb2YgdGhlIHRlc3Qgc2VydmVyLCAzMiBieXRlcw"
 
@@ -137,7 +149,7 @@ func refusalHeader(status int) http.Header {
 
 func startNaiveTestServer(t *testing.T, quicServer bool, certificate testCertificate) *naiveTestServer {
 	t.Helper()
-	s := &naiveTestServer{t: t, quic: quicServer, requests: make(map[string]http.Header), unpadded: make(map[string][]byte), ends: make(map[string]error)}
+	s := &naiveTestServer{t: t, quic: quicServer, requests: make(map[string]http.Header), unpadded: make(map[string][]byte), ends: make(map[string]error), gone: make(map[string]chan struct{})}
 	tlsConfig := &tls.Config{
 		Certificates: []tls.Certificate{certificate.tls},
 		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
@@ -228,10 +240,39 @@ func (s *naiveTestServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = s.unpaddedEcho(r.Host, r.Body, w, flusher)
 		return
 	}
-	err = naiveEcho(r.Body, w, flusher)
+	frames := &naiveFrames{writer: w, flusher: flusher}
+	err = naiveEcho(r.Body, frames)
 	s.access.Lock()
 	s.ends[r.Host] = err
 	s.access.Unlock()
+	switch host {
+	case "linger-silent.test":
+		gone := s.streamGone(r.Host)
+		<-r.Context().Done()
+		close(gone)
+	case "linger-trickle.test":
+		for range lingerTrickles {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(s.trickleEvery):
+			}
+			if frames.write([]byte{'.'}) != nil {
+				return
+			}
+		}
+	}
+}
+
+// streamGone is closed when the client gives up the stream of the tunnel to destination that the server left open
+// ("linger-silent.test").
+func (s *naiveTestServer) streamGone(destination string) chan struct{} {
+	s.access.Lock()
+	defer s.access.Unlock()
+	if s.gone[destination] == nil {
+		s.gone[destination] = make(chan struct{})
+	}
+	return s.gone[destination]
 }
 
 // requestEnd returns how the request of the tunnel to destination ended: io.EOF where the client ended it, another
@@ -286,9 +327,33 @@ func (s *naiveTestServer) requestHeader(destination string) http.Header {
 // naivePaddedFrames is how many frames naive pads in each direction.
 const naivePaddedFrames = 8
 
-// naiveEcho writes back what it reads, both with naive's padding of the first frames: a frame is the length of the
-// payload (2 bytes, big endian), the length of the padding (1 byte), the payload and the padding.
-func naiveEcho(reader io.Reader, writer io.Writer, flusher http.Flusher) error {
+// naiveFrames writes a tunnel's answer with naive's padding of the first frames: a frame is the length of the payload
+// (2 bytes, big endian), the length of the padding (1 byte), the payload and the padding.
+type naiveFrames struct {
+	writer  io.Writer
+	flusher http.Flusher
+	written int
+}
+
+func (f *naiveFrames) write(payload []byte) error {
+	if f.written < naivePaddedFrames {
+		const paddingLength = 16
+		framed := make([]byte, 3+len(payload)+paddingLength)
+		binary.BigEndian.PutUint16(framed, uint16(len(payload)))
+		framed[2] = paddingLength
+		copy(framed[3:], payload)
+		payload = framed
+	}
+	f.written++
+	if _, err := f.writer.Write(payload); err != nil {
+		return err
+	}
+	f.flusher.Flush()
+	return nil
+}
+
+// naiveEcho writes back what it reads, both with naive's padding of the first frames.
+func naiveEcho(reader io.Reader, frames *naiveFrames) error {
 	buffer := make([]byte, 65535)
 	for frame := 0; ; frame++ {
 		var payload []byte
@@ -311,17 +376,8 @@ func naiveEcho(reader io.Reader, writer io.Writer, flusher http.Flusher) error {
 			}
 			payload = buffer[:n]
 		}
-		if frame < naivePaddedFrames {
-			const paddingLength = 16
-			framed := make([]byte, 3+len(payload)+paddingLength)
-			binary.BigEndian.PutUint16(framed, uint16(len(payload)))
-			framed[2] = paddingLength
-			copy(framed[3:], payload)
-			payload = framed
-		}
-		if _, err := writer.Write(payload); err != nil {
+		if err := frames.write(payload); err != nil {
 			return err
 		}
-		flusher.Flush()
 	}
 }

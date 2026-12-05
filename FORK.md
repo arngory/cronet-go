@@ -41,6 +41,11 @@ builds, and the release that took it loses its source. A new pin gets a branch o
   open, where `Close` cancels the stream. A naive server half-closes the destination on it, as on a client's FIN,
   and the CONNECT of a tunnel that is ended before anything was written still leaves. `NaiveConn` gains the method:
   another implementation of the interface needs it too.
+  `NaiveClientOptions.HalfCloseLinger` (`BidirectionalConn.SetHalfCloseLinger`; zero, the default: none) bounds how
+  long such a stream may stay with nothing coming: a half-closed stream no byte is read from for that long is reset
+  and its `Read` fails with `ErrHalfCloseLinger`; every read with bytes starts the time again, and a stream that was
+  never half-closed is not touched. Without it a destination that takes the FIN and neither answers nor closes keeps
+  the stream, one of the session's concurrent streams with it, and the session from going idle.
 - **Windows** amd64 and arm64 libraries; `libcronet.dll` is loaded from the executable's directory only, not `PATH`.
 - **Desktop options**: `DenyLoad(reason)`
   stops the purego loader for good after a host's own check refuses the library; `NaiveClientOptions` gains

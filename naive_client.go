@@ -78,6 +78,7 @@ type NaiveClient struct {
 	quicCongestionControl   QUICCongestionControl
 	quicAllowLocalRoots     bool
 	quicIdleTimeout         time.Duration
+	halfCloseLinger         time.Duration
 	quicVersion             string
 	quicDisableTLSZeroRTT   bool
 	noPostQuantum           bool
@@ -133,6 +134,10 @@ type NaiveClientOptions struct {
 	QUICVersion string
 	// QUICDisableTLSZeroRTT sets disable_tls_zero_rtt in the QUIC experimental options.
 	QUICDisableTLSZeroRTT bool
+	// HalfCloseLinger, when positive, is each tunnel's BidirectionalConn.SetHalfCloseLinger: a tunnel whose
+	// CloseWrite has ended the client's side and that the server then sends nothing through for this long is
+	// reset. Zero: such a tunnel lasts until the server ends it or it is closed.
+	HalfCloseLinger time.Duration
 	// NoPostQuantum disables post-quantum TLS key agreement (X25519MLKEM768) via the
 	// experimental "no_post_quantum" option for networks whose DPI drops oversized ClientHellos.
 	NoPostQuantum bool
@@ -261,6 +266,7 @@ func NewNaiveClient(config NaiveClientOptions) (*NaiveClient, error) {
 		quicCongestionControl:    config.QUICCongestionControl,
 		quicAllowLocalRoots:      config.QUICAllowLocallyTrustedRoots,
 		quicIdleTimeout:          config.QUICIdleTimeout,
+		halfCloseLinger:          config.HalfCloseLinger,
 		quicVersion:              config.QUICVersion,
 		quicDisableTLSZeroRTT:    config.QUICDisableTLSZeroRTT,
 		noPostQuantum:            config.NoPostQuantum,
@@ -743,6 +749,7 @@ func (c *NaiveClient) dialEarly(ctx context.Context, destination M.Socksaddr, st
 		}
 	}
 	conn := streamEngine.CreateConn(ctx, c.logger, true, false)
+	conn.halfCloseLinger = c.halfCloseLinger
 	err := conn.Start("CONNECT", c.serverURL, headers, 0, false)
 	if err != nil {
 		return nil, err
