@@ -48,47 +48,74 @@ type BidirectionalConn struct {
 	// endBuffer is what the write that ends the request's side points at: the library refuses a null buffer, even
 	// for no bytes, and keeps the pointer until OnWriteCompleted
 	endBuffer [1]byte
-	// halfCloseLinger: see SetHalfCloseLinger. The rest of the linger's state is under access: its timer, when it
-	// runs out (a read puts that off; the timer looks when it fires), and the error the stream ends with once it
-	// has. lingering is set with the timer, so that a read of a stream never half-closed pays one atomic load
+	// halfCloseLinger: see SetHalfCloseLinger. The rest of the linger's state is under access: whether CloseWrite has
+	// ended the request's side, the linger's timer, when its time runs out, and the error the stream ends with once
+	// it has. The time runs only while a read waits for the server (reading): it runs out a linger after the later of
+	// the request's end and the start of the read that waits; the timer looks when it fires. lingering is set while
+	// the linger runs, so that a read of a stream without one takes no lock for it; reading is set by Read, under
+	// access where the linger runs, and cleared by Read once it returns and by OnReadCompleted, without it
 	halfCloseLinger time.Duration
+	halfClosed      bool
 	lingerTimer     *time.Timer
 	lingerUntil     time.Time
 	lingerErr       error
 	lingering       atomic.Bool
+	reading         atomic.Bool
 }
 
 // ErrHalfCloseLinger is what Read returns on a stream cancelled for its linger (SetHalfCloseLinger): after CloseWrite
-// the server sent nothing for that long.
+// the server sent nothing for that long while the stream was being read.
 var ErrHalfCloseLinger = E.Extend(os.ErrDeadlineExceeded, "half-closed stream: nothing from the server")
 
 // SetHalfCloseLinger bounds how long a stream stays half-closed with nothing coming: once CloseWrite has ended the
-// request's side, a stream no byte of the response is read from for linger is cancelled (as by Close: a reset to the
-// server), and its Read fails with ErrHalfCloseLinger. Every read that returns bytes starts the time again, so an
-// answer that keeps coming is never cut. A stream whose request's side was not ended is not touched. Zero, the
-// default, is no bound: the stream then lasts until the server ends it or it is closed. Set it before CloseWrite.
+// request's side, a stream whose Read waits for linger with no byte of the response coming is cancelled (as by Close:
+// a reset to the server), and its Read fails with ErrHalfCloseLinger. The time runs only while a Read waits: what the
+// server sent while nobody read waits in the library's buffers for the next Read, however late it comes, so an app
+// that is slow to read is not taken for a silent server, and an answer that keeps coming is never cut. A stream whose
+// request's side was not ended is not touched. Zero or less, the default, is no bound: the stream then lasts until the
+// server ends it or it is closed.
+//
+// It is meant to be set before CloseWrite. Set later it takes effect at once: zero or less stops a linger that runs,
+// and a positive linger starts one, or changes the one that runs, with its time counted from the call.
 //
 // Why bound it: a server (a proxy's destination behind it) that takes the end of the request and neither answers nor
 // ends keeps the stream for good otherwise, and with it one of the session's concurrent streams and the session
 // itself, which does not go idle while a stream is open.
 func (c *BidirectionalConn) SetHalfCloseLinger(linger time.Duration) {
 	c.access.Lock()
+	defer c.access.Unlock()
 	c.halfCloseLinger = linger
-	c.access.Unlock()
+	if c.halfClosed {
+		c.lingerLocked()
+	}
 }
 
-// startLingerLocked starts the linger of a stream whose request's side has just been ended.
-func (c *BidirectionalConn) startLingerLocked() {
-	if c.halfCloseLinger <= 0 || c.lingerTimer != nil {
+// lingerLocked starts the linger of a stream whose request's side has ended, or restarts it with the time it is set
+// to now, or stops it if that is none.
+func (c *BidirectionalConn) lingerLocked() {
+	if c.halfCloseLinger <= 0 {
+		c.lingering.Store(false)
+		if c.lingerTimer != nil {
+			c.lingerTimer.Stop()
+		}
+		return
+	}
+	if c.cancelled {
 		return
 	}
 	c.lingerUntil = time.Now().Add(c.halfCloseLinger)
-	c.lingerTimer = time.AfterFunc(c.halfCloseLinger, c.lingerExpired)
 	c.lingering.Store(true)
+	if c.lingerTimer == nil {
+		c.lingerTimer = time.AfterFunc(c.halfCloseLinger, c.lingerExpired)
+	} else {
+		c.lingerTimer.Reset(c.halfCloseLinger)
+	}
 }
 
-// lingerExpired runs when the linger's timer fires: the stream is cancelled if nothing was read meanwhile, else the
-// timer waits for what the last read left of the time.
+// lingerExpired runs when the linger's timer fires: the stream is cancelled if a read has waited the whole linger.
+// Else the timer waits for what is left of the time of the read that waits, or, with none waiting, a whole linger: a
+// read that starts later runs out no sooner. It judges the stream as it is when it gets access, so that a fire
+// that a Stop or a Reset came too late for does no harm.
 func (c *BidirectionalConn) lingerExpired() {
 	c.access.Lock()
 	defer c.access.Unlock()
@@ -99,6 +126,13 @@ func (c *BidirectionalConn) lingerExpired() {
 		return
 	default:
 	}
+	if c.cancelled || !c.lingering.Load() {
+		return
+	}
+	if !c.reading.Load() {
+		c.lingerTimer.Reset(c.halfCloseLinger)
+		return
+	}
 	if left := time.Until(c.lingerUntil); left > 0 {
 		c.lingerTimer.Reset(left)
 		return
@@ -108,13 +142,19 @@ func (c *BidirectionalConn) lingerExpired() {
 	c.cancelLocked()
 }
 
-// lingerRead puts the linger off after a read that returned bytes.
-func (c *BidirectionalConn) lingerRead() {
+// startReading marks a Read that waits for the server; the caller clears reading when the Read returns. Where the
+// linger runs, its time starts there: under access, before the mark, so that the timer never sees a read waiting
+// with the time of an earlier one. Where it does not, a linger that starts later starts its time itself.
+func (c *BidirectionalConn) startReading() {
 	if !c.lingering.Load() {
+		c.reading.Store(true)
 		return
 	}
 	c.access.Lock()
-	c.lingerUntil = time.Now().Add(c.halfCloseLinger)
+	if c.lingering.Load() {
+		c.lingerUntil = time.Now().Add(c.halfCloseLinger)
+	}
+	c.reading.Store(true)
 	c.access.Unlock()
 }
 
@@ -226,6 +266,8 @@ func (c *BidirectionalConn) Read(p []byte) (n int, err error) {
 	case <-c.readSemaphore:
 	}
 	defer func() { c.readSemaphore <- struct{}{} }()
+	c.startReading()
+	defer c.reading.Store(false)
 
 	if err := c.waitReady(c.readWaitHeaders, c.readDeadline.Wait()); err != nil {
 		return 0, err
@@ -246,7 +288,6 @@ func (c *BidirectionalConn) Read(p []byte) (n int, err error) {
 
 	select {
 	case bytesRead := <-c.read:
-		c.lingerRead()
 		return bytesRead, nil
 	case <-c.readDeadline.Wait():
 		c.access.Lock()
@@ -363,7 +404,8 @@ func (c *BidirectionalConn) CloseWrite() error {
 	}
 	c.writeEnded = true
 	c.stream.End(&c.endBuffer[0])
-	c.startLingerLocked()
+	c.halfClosed = true
+	c.lingerLocked()
 	c.access.Unlock()
 
 	select {
@@ -536,6 +578,9 @@ func (c *bidirectionalHandler) OnResponseHeadersReceived(stream BidirectionalStr
 }
 
 func (c *bidirectionalHandler) OnReadCompleted(stream BidirectionalStream, bytesRead int) {
+	// what the server sent is here, or its end: the read waits no longer, and from here on the linger's timer can
+	// only find it so (the bytes go to Read whatever the timer does next)
+	c.reading.Store(false)
 	if bytesRead == 0 {
 		c.terminate(io.EOF)
 		return

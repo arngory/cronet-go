@@ -104,10 +104,12 @@ func validSelfSignedCertificate(t *testing.T, commonName string) testCertificate
 //     the tunnel padded, as a server that has not seen the client ask;
 //   - it records the supported groups of every ClientHello;
 //   - it records how the request of each padded tunnel ended, and ends its answer there;
-//   - to "linger-silent.test" it does not end its answer where the request ended: it sends nothing more and waits for
-//     the client to give the stream up, which it records;
+//   - to "linger-silent.test", and any other "linger-silent<...>.test", it does not end its answer where the request
+//     ended: it sends nothing more and waits for the client to give the stream up, which it records;
 //   - to "linger-trickle.test" it sends lingerTrickles more bytes after the request's end, one every trickleEvery, and
-//     then ends its answer.
+//     then ends its answer;
+//   - to "linger-answer-<n>.test" it waits n microseconds after the request's end, then sends lingerTrickles more
+//     bytes, a frame each and back to back, and ends its answer.
 type naiveTestServer struct {
 	t    *testing.T
 	quic bool
@@ -124,8 +126,8 @@ type naiveTestServer struct {
 	trickleEvery time.Duration
 }
 
-// lingerTrickles is how many bytes "linger-trickle.test" sends after the request's end: with the echo's frame, within
-// naive's padded frames.
+// lingerTrickles is how many bytes "linger-trickle.test" and "linger-answer-<n>.test" send after the request's end:
+// with the echo's frame, within naive's padded frames.
 const lingerTrickles = 6
 
 const naiveTestNonce = "bm9uY2Ugb2YgdGhlIHRlc3Qgc2VydmVyLCAzMiBieXRlcw"
@@ -245,12 +247,28 @@ func (s *naiveTestServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.access.Lock()
 	s.ends[r.Host] = err
 	s.access.Unlock()
-	switch host {
-	case "linger-silent.test":
+	answerAfter, answers := strings.CutPrefix(strings.TrimSuffix(host, ".test"), "linger-answer-")
+	switch {
+	case strings.HasPrefix(host, "linger-silent"):
 		gone := s.streamGone(r.Host)
 		<-r.Context().Done()
 		close(gone)
-	case "linger-trickle.test":
+	case answers:
+		micros, err := strconv.Atoi(answerAfter)
+		if err != nil {
+			return
+		}
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(time.Duration(micros) * time.Microsecond):
+		}
+		for range lingerTrickles {
+			if frames.write([]byte{'.'}) != nil {
+				return
+			}
+		}
+	case host == "linger-trickle.test":
 		for range lingerTrickles {
 			select {
 			case <-r.Context().Done():
@@ -265,7 +283,7 @@ func (s *naiveTestServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // streamGone is closed when the client gives up the stream of the tunnel to destination that the server left open
-// ("linger-silent.test").
+// ("linger-silent<...>.test").
 func (s *naiveTestServer) streamGone(destination string) chan struct{} {
 	s.access.Lock()
 	defer s.access.Unlock()

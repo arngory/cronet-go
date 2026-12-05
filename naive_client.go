@@ -135,8 +135,9 @@ type NaiveClientOptions struct {
 	// QUICDisableTLSZeroRTT sets disable_tls_zero_rtt in the QUIC experimental options.
 	QUICDisableTLSZeroRTT bool
 	// HalfCloseLinger, when positive, is each tunnel's BidirectionalConn.SetHalfCloseLinger: a tunnel whose
-	// CloseWrite has ended the client's side and that the server then sends nothing through for this long is
-	// reset. Zero: such a tunnel lasts until the server ends it or it is closed.
+	// CloseWrite has ended the client's side and whose Read then waits this long with nothing from the server is
+	// reset; the time runs only while a Read waits. Zero: such a tunnel lasts until the server ends it or it is
+	// closed.
 	HalfCloseLinger time.Duration
 	// NoPostQuantum disables post-quantum TLS key agreement (X25519MLKEM768) via the
 	// experimental "no_post_quantum" option for networks whose DPI drops oversized ClientHellos.
