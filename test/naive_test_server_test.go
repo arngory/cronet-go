@@ -102,7 +102,8 @@ func validSelfSignedCertificate(t *testing.T, commonName string) testCertificate
 //     type, and for type 0 echoes the tunnel unpadded and records what it read;
 //   - to "unsolicited-padding-reply.test" it answers padding-type-reply: 0 whatever the request offered, and echoes
 //     the tunnel padded, as a server that has not seen the client ask;
-//   - it records the supported groups of every ClientHello.
+//   - it records the supported groups of every ClientHello;
+//   - it records how the request of each padded tunnel ended, and ends its answer there.
 type naiveTestServer struct {
 	t    *testing.T
 	quic bool
@@ -111,6 +112,7 @@ type naiveTestServer struct {
 	access   sync.Mutex
 	requests map[string]http.Header // by the destination of the CONNECT
 	unpadded map[string][]byte      // what an unpadded tunnel read, by the destination of the CONNECT
+	ends     map[string]error       // how the request of a tunnel ended, by the destination: io.EOF for its end
 	curves   [][]tls.CurveID        // the supported groups of each ClientHello
 }
 
@@ -135,7 +137,7 @@ func refusalHeader(status int) http.Header {
 
 func startNaiveTestServer(t *testing.T, quicServer bool, certificate testCertificate) *naiveTestServer {
 	t.Helper()
-	s := &naiveTestServer{t: t, quic: quicServer, requests: make(map[string]http.Header), unpadded: make(map[string][]byte)}
+	s := &naiveTestServer{t: t, quic: quicServer, requests: make(map[string]http.Header), unpadded: make(map[string][]byte), ends: make(map[string]error)}
 	tlsConfig := &tls.Config{
 		Certificates: []tls.Certificate{certificate.tls},
 		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
@@ -226,7 +228,18 @@ func (s *naiveTestServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = s.unpaddedEcho(r.Host, r.Body, w, flusher)
 		return
 	}
-	_ = naiveEcho(r.Body, w, flusher)
+	err = naiveEcho(r.Body, w, flusher)
+	s.access.Lock()
+	s.ends[r.Host] = err
+	s.access.Unlock()
+}
+
+// requestEnd returns how the request of the tunnel to destination ended: io.EOF where the client ended it, another
+// error where the stream broke off, nil while it lasts (or if there was none).
+func (s *naiveTestServer) requestEnd(destination string) error {
+	s.access.Lock()
+	defer s.access.Unlock()
+	return s.ends[destination]
 }
 
 // unpaddedEcho writes back what it reads as it is, and records it under destination.

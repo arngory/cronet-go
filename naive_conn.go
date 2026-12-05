@@ -242,6 +242,10 @@ type NaiveConn interface {
 	// ResponseHeader returns the header fields of the response to the CONNECT, every value of each, pseudo-headers
 	// left out, once Handshake has seen a 200; nil before. The caller may change the returned copy.
 	ResponseHeader() http.Header
+	// CloseWrite ends the client's side of the tunnel and leaves the server's open (BidirectionalConn.CloseWrite): the
+	// server half-closes the destination, as a client's FIN would, and what the destination still sends is read to
+	// its end. The CONNECT leaves before it, also when nothing was written.
+	CloseWrite() error
 }
 
 // ConnectError is the error of a CONNECT that the server answered, with a status other than 200.
@@ -332,6 +336,10 @@ func (c *naiveConn) ResponseHeader() http.Header {
 		return nil
 	}
 	return header
+}
+
+func (c *naiveConn) CloseWrite() error {
+	return baderror.WrapH2(c.conn.CloseWrite())
 }
 
 func (c *naiveConn) Read(p []byte) (n int, err error) {

@@ -96,6 +96,13 @@ func (s BidirectionalStream) Write(buffer []byte, endOfStream bool) int {
 	return int(cronet.BidirectionalStreamWrite(s.ptr, unsafe.Pointer(&buffer[0]), int32(len(buffer)), endOfStream))
 }
 
+// End ends the request's side of the stream with no more data: an empty write with endOfStream set, answered by
+// OnWriteCompleted as a write is. The library refuses a null buffer whatever the count, so end is a byte for it to
+// point at, which must stay where it is until that callback.
+func (s BidirectionalStream) End(end *byte) int {
+	return int(cronet.BidirectionalStreamWrite(s.ptr, unsafe.Pointer(end), 0, true))
+}
+
 func (s BidirectionalStream) Flush() {
 	cronet.BidirectionalStreamFlush(s.ptr)
 }

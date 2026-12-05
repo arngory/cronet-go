@@ -41,6 +41,11 @@ type BidirectionalConn struct {
 	onTerminate      func()
 	readDeadline     pipe.Deadline
 	writeDeadline    pipe.Deadline
+	// writeEnded: CloseWrite has ended the request's side; read and written under writeSemaphore
+	writeEnded bool
+	// endBuffer is what the write that ends the request's side points at: the library refuses a null buffer, even
+	// for no bytes, and keeps the pointer until OnWriteCompleted
+	endBuffer [1]byte
 }
 
 func (e StreamEngine) CreateConn(ctx context.Context, l logger.ContextLogger, readWaitHeaders bool, writeWaitHeaders bool) *BidirectionalConn {
@@ -203,6 +208,10 @@ func (c *BidirectionalConn) Write(p []byte) (n int, err error) {
 	}
 	defer func() { c.writeSemaphore <- struct{}{} }()
 
+	if c.writeEnded {
+		return 0, io.ErrClosedPipe
+	}
+
 	if err := c.waitReady(c.writeWaitHeaders, c.writeDeadline.Wait()); err != nil {
 		return 0, err
 	}
@@ -241,6 +250,76 @@ func (c *BidirectionalConn) Write(p []byte) (n int, err error) {
 		<-c.writeDone
 		return 0, net.ErrClosed
 	}
+}
+
+// CloseWrite ends the request's side of the stream and leaves the response's open, as a TCP connection's CloseWrite
+// does: the server reads the end of the request (END_STREAM over HTTP/2, the stream's FIN over HTTP/3) and may go on
+// answering, and Read returns what it sends until it ends the stream. Close cancels the stream instead, with
+// whatever of the request and the response is still on its way. A stream that has not opened yet is waited for, as a
+// write is, so the request leaves before its end does. A Write after it fails with io.ErrClosedPipe; a second
+// CloseWrite does nothing. On a stream the server has already ended it returns nil: there is no side left to end.
+func (c *BidirectionalConn) CloseWrite() error {
+	select {
+	case <-c.close:
+		return net.ErrClosed
+	case <-c.done:
+		return endedError(c.err)
+	case <-c.writeSemaphore:
+	}
+	defer func() { c.writeSemaphore <- struct{}{} }()
+
+	if c.writeEnded {
+		return nil
+	}
+
+	if err := c.waitReady(c.writeWaitHeaders, c.writeDeadline.Wait()); err != nil {
+		return endedError(err)
+	}
+
+	c.access.Lock()
+	select {
+	case <-c.close:
+		c.access.Unlock()
+		return net.ErrClosed
+	case <-c.done:
+		c.access.Unlock()
+		return endedError(c.err)
+	default:
+	}
+	c.writeEnded = true
+	c.stream.End(&c.endBuffer[0])
+	c.access.Unlock()
+
+	select {
+	case <-c.write:
+		return nil
+	case <-c.writeDeadline.Wait():
+		c.access.Lock()
+		c.cancelLocked()
+		c.access.Unlock()
+		for {
+			select {
+			case <-c.write:
+			case <-c.done:
+				return os.ErrDeadlineExceeded
+			}
+		}
+	case <-c.done:
+		<-c.writeDone
+		return endedError(c.err)
+	case <-c.close:
+		<-c.writeDone
+		return net.ErrClosed
+	}
+}
+
+// endedError is the error of ending the request's side of a stream that is over: none if it ended as a stream
+// does, with the server's end of it.
+func endedError(err error) error {
+	if err == io.EOF {
+		return nil
+	}
+	return err
 }
 
 func (c *BidirectionalConn) Done() <-chan struct{} {

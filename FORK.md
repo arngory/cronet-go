@@ -36,6 +36,11 @@ builds, and the release that took it loses its source. A new pin gets a branch o
   (`chrome_root_store*.go`); an option for QUIC to take a locally trusted root.
 - **CONNECT header fields per stream** and `ConnectError` with the status and fields of a refusal
   (`DialEarlyWithHeaders`, `DialContextWithHeaders`; raycontrol `docs/spec/app-attest-v1.md`).
+- **Half-close**: `CloseWrite` on `BidirectionalConn` and `NaiveConn` ends the request's side of a stream (an empty
+  write with the end of the stream: END_STREAM over HTTP/2, the stream's FIN over HTTP/3) and leaves the response's
+  open, where `Close` cancels the stream. A naive server half-closes the destination on it, as on a client's FIN,
+  and the CONNECT of a tunnel that is ended before anything was written still leaves. `NaiveConn` gains the method:
+  another implementation of the interface needs it too.
 - **Windows** amd64 and arm64 libraries; `libcronet.dll` is loaded from the executable's directory only, not `PATH`.
 - **Desktop options**: `DenyLoad(reason)`
   stops the purego loader for good after a host's own check refuses the library; `NaiveClientOptions` gains

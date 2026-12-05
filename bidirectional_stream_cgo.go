@@ -136,6 +136,13 @@ func (c BidirectionalStream) Write(buffer []byte, endOfStream bool) int {
 	return int(C.bidirectional_stream_write((*C.bidirectional_stream)(unsafe.Pointer(c.ptr)), (*C.char)(unsafe.Pointer(&buffer[0])), C.int(len(buffer)), C.bool(endOfStream)))
 }
 
+// End ends the request's side of the stream with no more data: an empty write with |end_of_stream| set, answered by
+// BidirectionalStreamCallback.OnWriteCompleted() as a write is. The library refuses a null buffer whatever the
+// count, so |end| is a byte for it to point at, which must stay where it is until that callback.
+func (c BidirectionalStream) End(end *byte) int {
+	return int(C.bidirectional_stream_write((*C.bidirectional_stream)(unsafe.Pointer(c.ptr)), (*C.char)(unsafe.Pointer(end)), 0, C.bool(true)))
+}
+
 // Flush Flushes pending writes. This method should not be called before invocation of
 // BidirectionalStreamCallback.OnStreamReady() method.
 // For each previously called Write()
